@@ -603,7 +603,7 @@ export interface IngestRequest {
 }
 
 /** `key_id` on rows the Worker writes about itself; no API key sent them. */
-export const TELEMETRY_KEY_ID = "log-cannon-ingest";
+const TELEMETRY_KEY_ID = "log-cannon-ingest";
 
 /**
  * Write the Worker's own CLEF events (slow requests, losses, alert evaluator
