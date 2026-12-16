@@ -246,7 +246,7 @@ Every alert reads Basin, and the evaluator holds a whole tick while Basin trails
 
 | Check | Fails when |
 |-------|-----------|
-| `alert-evaluation` | No alert evaluation has ended without an error for `DEADMAN_STALE_MINUTES` (or twice the shortest interval among alerts whose last run didn't error, if that is longer). Covers a stalled Basin, failing Basin queries, a stuck lease and a dead cron alike. An alert just created, edited or switched on is left out until it has had the same limit; the other alerts still count, so editing one during an outage changes nothing. Passes with `ALERTS_MODE = "off"` or no enabled alert. |
+| `alert-evaluation` | No alert evaluation has ended without an error for `DEADMAN_STALE_MINUTES` (or twice the shortest alert interval, if that is longer). Covers a stalled Basin, failing Basin queries, a stuck lease and a dead cron alike. An alert just created, edited or switched on is left out until it has had the same limit; the other alerts still count, so editing one during an outage changes nothing. Passes with `ALERTS_MODE = "off"` or no enabled alert. |
 | `ingest-write` | `BASIN_WRITE` isn't `"true"` or the `LOGS` binding is missing, so ingest is answering 2xx and storing nothing. |
 
 It reports three ways. Use at least one that runs outside the Worker, because the notice is sent from the cron and keeps its state in D1, so it can't report a cron that has stopped or a D1 outage.

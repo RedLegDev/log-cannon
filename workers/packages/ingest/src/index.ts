@@ -1114,9 +1114,10 @@ export async function scheduled(env: Env): Promise<void> {
 }
 
 /**
- * How long the dead-man check waits for this tick's alert evaluation before
- * running without it. The evaluation's outcome only words the notice; the
- * check itself reads D1, so an evaluation that hangs can't hold it back.
+ * How long the dead-man notice waits for this tick's alert evaluation before
+ * going without it. The evaluation's outcome only words the notice; the check
+ * and the heartbeat don't wait for it, so an evaluation that hangs can't hold
+ * them back.
  */
 const DEADMAN_HINT_WAIT_MS = 20_000; // not exported: the runtime rejects a numeric export on the entry module
 
@@ -1124,11 +1125,10 @@ async function deadmanTick(env: Env, alerts: Promise<TickSummary | null>): Promi
   const source = env.ALERTS_SOURCE?.trim() || "log-cannon-alerts";
   try {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const hint = await Promise.race([
+    const hint = Promise.race([
       alerts,
       new Promise<undefined>((resolve) => void (timer = setTimeout(() => resolve(undefined), DEADMAN_HINT_WAIT_MS))),
-    ]);
-    if (timer !== undefined) clearTimeout(timer);
+    ]).finally(() => timer !== undefined && clearTimeout(timer));
     const tick = await runDeadman(env, {
       now: () => new Date(),
       emit: (lines) => sendTelemetry(env, source, lines).catch(warnReportFailed),

@@ -36,7 +36,7 @@
 import { deliverAlert, type DeliveryEnv, type DeliveryResult } from "./alerts/deliver";
 import { alertsMode } from "./alerts/evaluate";
 import { acquireLease, destinationsByIds, releaseLease, type AlertRow } from "./alerts/store";
-import { basinWriteEnabled, type LogStream } from "./basin";
+import { basinWriteEnabled, within, type LogStream } from "./basin";
 
 export interface DeadmanEnv extends DeliveryEnv {
   KEYS_DB: D1Database;
@@ -96,11 +96,14 @@ interface EnabledAlert {
   interval_seconds: number;
   updated_at: string;
   last_run_at: string | null;
-  last_status: string | null;
 }
 
-/** How far back, at least, the newest good evaluation is looked for; past the lookback, the age reads as it. */
-export const EVALUATION_LOOKBACK_MS = 24 * 3_600_000;
+/**
+ * How far past the stale limit the newest good evaluation is looked for;
+ * with none in that window the age reads as the window. Short on purpose:
+ * while every run is erroring, each read walks every row in the window.
+ */
+export const LOOKBACK_MARGIN_MS = 3_600_000;
 
 /** Every check, from D1 and the Worker's config alone. Throws if D1 does. */
 export async function deadmanStatus(env: DeadmanEnv, now: Date): Promise<DeadmanStatus> {
@@ -113,7 +116,7 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
   const mode = alertsMode(env.ALERTS_MODE);
   if (mode === "off") return { name, ok: true, unwatched: true, detail: "ALERTS_MODE is off, so there is nothing to watch." };
   const enabled = (
-    await env.KEYS_DB.prepare("SELECT interval_seconds, updated_at, last_run_at, last_status FROM alerts WHERE enabled = 1").all<EnabledAlert>()
+    await env.KEYS_DB.prepare("SELECT interval_seconds, updated_at, last_run_at FROM alerts WHERE enabled = 1").all<EnabledAlert>()
   ).results;
   if (!enabled.length) return { name, ok: true, unwatched: true, detail: "No alert is enabled, so there is nothing to watch." };
   const staleFloor = minutes(env.DEADMAN_STALE_MINUTES, DEFAULT_STALE_MINUTES) * 60;
@@ -125,7 +128,25 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
     const changed = Date.parse(a.updated_at);
     return !Number.isFinite(changed) || now.getTime() - changed > Math.max(staleFloor, 2 * a.interval_seconds) * 1000;
   });
+  const newestGoodAfter = (after: number) =>
+    env.KEYS_DB.prepare("SELECT evaluated_at FROM alert_evaluations WHERE evaluated_at > ? AND status != 'error' ORDER BY evaluated_at DESC LIMIT 1")
+      .bind(new Date(after).toISOString())
+      .first<{ evaluated_at: string }>();
   if (!established.length) {
+    // Nothing to judge by, which passes, unless an alarm is already up: an
+    // edit doesn't end an outage, so the poll and the heartbeat keep saying
+    // so until an evaluation ends cleanly.
+    const alarm = await env.KEYS_DB.prepare("SELECT holder, expires_at FROM cron_leases WHERE name = ?").bind(ALARM).first<{ holder: string; expires_at: number }>();
+    const began = Date.parse(alarm?.holder ?? "");
+    if (alarm && alarm.expires_at !== RECOVERY_PENDING && Number.isFinite(began) && !(await newestGoodAfter(began))) {
+      return {
+        name,
+        ok: false,
+        ageSeconds: Math.max(0, Math.round((now.getTime() - began) / 1000)),
+        staleAfterSeconds: staleFloor,
+        detail: `Failing since ${alarm.holder}. Every enabled alert has been changed since, and none has evaluated cleanly.`,
+      };
+    }
     return {
       name,
       ok: true,
@@ -134,22 +155,18 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
     };
   }
   // Twice the shortest interval, so a deployment whose only alerts run hourly
-  // isn't stale between runs. The shortest among alerts whose last run didn't
-  // error: one broken minutely alert beside healthy hourly ones leaves good
-  // evaluations an hour apart, and that is alerting working. When every alert
-  // errors, all of them count, which is the failing-Basin-SQL case.
-  const clean = established.filter((a) => a.last_status !== "error");
-  const staleAfterSeconds = Math.max(staleFloor, 2 * Math.min(...(clean.length ? clean : established).map((a) => a.interval_seconds)));
+  // isn't stale between runs. The shortest of every established alert,
+  // erroring ones included: with Basin SQL failing, the short-interval alerts
+  // error first, and a slow alert that last ran cleanly must not stretch the
+  // limit to its own. The cost is that a deployment whose shortest-interval
+  // alerts are all broken, beside healthy slower ones, reads as dark.
+  const staleAfterSeconds = Math.max(staleFloor, 2 * Math.min(...established.map((a) => a.interval_seconds)));
   // An evaluation that errored doesn't count: with Basin SQL failing, every
   // alert still "runs" each interval and none of them can fire. The lookback
   // reaches past the limit, or daily alerts could never read as stale.
-  const lookbackMs = Math.max(EVALUATION_LOOKBACK_MS, staleAfterSeconds * 1000 + 3_600_000);
+  const lookbackMs = staleAfterSeconds * 1000 + LOOKBACK_MARGIN_MS;
   const lookback = now.getTime() - lookbackMs;
-  const good = await env.KEYS_DB.prepare(
-    "SELECT evaluated_at FROM alert_evaluations WHERE evaluated_at > ? AND status != 'error' ORDER BY evaluated_at DESC LIMIT 1",
-  )
-    .bind(new Date(lookback).toISOString())
-    .first<{ evaluated_at: string }>();
+  const good = await newestGoodAfter(lookback);
   // Aged from the newest good evaluation. With none in the lookback, from
   // when the longest-standing alert last changed, and no further back than
   // the lookback: alerting can't have worked before there was an alert.
@@ -160,7 +177,7 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
   const ok = ageSeconds <= staleAfterSeconds;
   const since = good
     ? `The newest evaluation that didn't error was at ${good.evaluated_at}`
-    : `No evaluation in the last ${Math.round(lookbackMs / 3_600_000)} hours ended without an error`;
+    : `No evaluation in the last ${Math.round(lookbackMs / 60_000)} minutes ended without an error`;
   const newestRun = enabled.reduce((m, a) => (a.last_run_at && a.last_run_at > m ? a.last_run_at : m), "");
   const erroring = newestRun > (good?.evaluated_at ?? "") ? ` Alerts are still being run (newest at ${newestRun}) and every run since has errored.` : "";
   return {
@@ -204,7 +221,7 @@ export function publicStatus(s: DeadmanStatus) {
  * unauthenticated, so this is what bounds the D1 reads a caller can cause.
  */
 export const HEALTH_CACHE_MS = 30_000;
-let cached: { at: number; status: Promise<DeadmanStatus | null> } | undefined;
+let cached: { at: number; status: DeadmanStatus | null } | undefined;
 
 export function __resetDeadmanCache(): void {
   cached = undefined;
@@ -213,19 +230,19 @@ export function __resetDeadmanCache(): void {
 /** `GET /health/deadman`. A D1 failure is a 503 too: the check can't pass. */
 export async function deadmanResponse(env: DeadmanEnv, now: Date): Promise<Response> {
   const headers = { "Content-Type": "application/json", "Cache-Control": "no-store" };
-  if (!cached || now.getTime() - cached.at >= HEALTH_CACHE_MS || now.getTime() < cached.at) {
-    // Stored before it settles, and a failure is kept like a result, so
-    // neither a burst of requests nor a D1 outage means a read per request.
-    cached = {
-      at: now.getTime(),
-      status: deadmanStatus(env, now).catch((e) => {
-        console.error(JSON.stringify({ event: "deadman-status-failed", error: e instanceof Error ? e.message : String(e) }));
-        return null;
-      }),
-    };
+  let entry = cached;
+  if (!entry || now.getTime() - entry.at >= HEALTH_CACHE_MS || now.getTime() < entry.at) {
+    // Only a settled result is shared, a failure included, so a D1 outage
+    // isn't a read per request. Requests that arrive while a read is out do
+    // their own: a promise belongs to the request that made it, and one that
+    // never settles would hold every later request (see `resolveKey`).
+    const status = await deadmanStatus(env, now).catch((e) => {
+      console.error(JSON.stringify({ event: "deadman-status-failed", error: e instanceof Error ? e.message : String(e) }));
+      return null;
+    });
+    entry = cached = { at: now.getTime(), status };
   }
-  const { at, status: pending } = cached;
-  const status = await pending;
+  const { at, status } = entry;
   if (!status) {
     return new Response(JSON.stringify({ status: "failing", checked_at: new Date(at).toISOString(), checks: [], error: "status unavailable" }), {
       status: 503,
@@ -252,8 +269,11 @@ export interface DeadmanDeps {
   now: () => Date;
   /** One CLEF line per state change, for the record once Basin is back. Never throws. */
   emit: (lines: string[]) => Promise<void>;
-  /** This tick's alert evaluation, to say why alerting is dark. */
-  hint?: AlertsHint | null;
+  /**
+   * This tick's alert evaluation, to say why alerting is dark. A promise is
+   * awaited only once the heartbeat is on its way.
+   */
+  hint?: AlertsHint | null | Promise<AlertsHint | null | undefined>;
   fetch?: typeof fetch;
 }
 
@@ -287,6 +307,15 @@ const PING_TIMEOUT_MS = 5_000;
  * the alarm.
  */
 export const NOTICE_LEASE_MS = 2 * 60_000;
+/**
+ * Longest one notice's deliveries may take together. Each target has its own
+ * timeout and they are tried in turn, so several hanging ones could outlast
+ * the lease; this keeps the send, and the record after it, inside it.
+ */
+export const NOTICE_DELIVERY_MS = 60_000;
+
+/** Mutable so a test can run the delivery limit without waiting a minute. */
+export const deadmanTiming = { noticeDeliveryMs: NOTICE_DELIVERY_MS };
 
 export async function runDeadman(env: DeadmanEnv, deps: DeadmanDeps): Promise<DeadmanTick> {
   const now = deps.now();
@@ -306,13 +335,17 @@ export async function runDeadman(env: DeadmanEnv, deps: DeadmanDeps): Promise<De
     return tick;
   }
   const tick: DeadmanTick = { status };
+  // The heartbeat leaves first and doesn't wait for the notice: a delivery
+  // can take a minute, and the Basin record after it longer with Basin down.
+  const beat = url ? ping(url, status, doFetch) : undefined;
   try {
-    await notify(env, deps, status, tick, now, doFetch);
+    const hint = await Promise.resolve(deps.hint).catch(() => null);
+    await notify(env, deps, hint, status, tick, now, doFetch);
   } catch (e) {
-    // The alarm's bookkeeping failed. The heartbeat below still goes out.
+    // The alarm's bookkeeping failed. The heartbeat is unaffected.
     console.error(JSON.stringify({ event: "deadman-notice-failed", error: e instanceof Error ? e.message : String(e) }));
   }
-  if (url) tick.ping = await ping(url, status, doFetch);
+  if (beat) tick.ping = await beat;
   return tick;
 }
 
@@ -322,7 +355,7 @@ function failingSince(status: DeadmanStatus, now: Date): string {
   return new Date(now.getTime() - (c?.ageSeconds ?? 0) * 1000).toISOString();
 }
 
-async function notify(env: DeadmanEnv, deps: DeadmanDeps, status: DeadmanStatus, tick: DeadmanTick, now: Date, doFetch: typeof fetch): Promise<void> {
+async function notify(env: DeadmanEnv, deps: DeadmanDeps, hint: AlertsHint | null | undefined, status: DeadmanStatus, tick: DeadmanTick, now: Date, doFetch: typeof fetch): Promise<void> {
   const db = env.KEYS_DB;
   const repeatMs = minutes(env.DEADMAN_REPEAT_MINUTES, DEFAULT_REPEAT_MINUTES) * 60_000;
   const hasTargets = list(env.DEADMAN_EMAILS).length + list(env.DEADMAN_DESTINATION_IDS).length > 0;
@@ -337,7 +370,11 @@ async function notify(env: DeadmanEnv, deps: DeadmanDeps, status: DeadmanStatus,
     tick.notice = kind;
     console.warn(JSON.stringify({ event: "deadman-alarm", kind, since, checks: status.checks }));
     if (hasTargets) {
-      const result = await deliverNotice(env, kind, status, since, now, deps.hint, doFetch);
+      // Cut short of the lease. A delivery cut here may still land, and the
+      // notice is then sent again next tick: twice, never out of order.
+      const result = await within(deliverNotice(env, kind, status, since, now, hint, doFetch), deadmanTiming.noticeDeliveryMs, "notice delivery").catch(
+        (e): DeliveryResult => ({ delivered: 0, attempts: [{ target: "all", ok: false, error: e instanceof Error ? e.message : String(e) }] }),
+      );
       tick.delivered = result.delivered;
       if (result.delivered === 0) {
         console.error(JSON.stringify({ event: "deadman-notice-failed", kind, attempts: result.attempts }));
