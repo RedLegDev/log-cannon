@@ -36,7 +36,8 @@ import { BasinQueryError, queryBasin } from "./basin-sql";
 import { CLEF_FIELDS } from "./parse/clef";
 import { handleMcp, type CreateLogArgs } from "./mcp";
 import { handleAlerts, handleDestinations, handleFirings } from "./alerts/api";
-import { runAlerts } from "./alerts/evaluate";
+import { runAlerts, type TickSummary } from "./alerts/evaluate";
+import { deadmanResponse, runDeadman } from "./deadman";
 import { runSupabasePull } from "./supabase/pull";
 import { runBasinSpillReplay } from "./basin-spill";
 import { RETENTION_CRON, runBasinRetention } from "./basin-retention";
@@ -126,6 +127,17 @@ interface Env {
   SUPABASE_PULL_PROJECTS?: string;
   SUPABASE_PULL_TABLES?: string;
   SUPABASE_ACCESS_TOKEN?: string;
+  /**
+   * The dead-man check (`src/deadman.ts`): is alerting itself alive, said
+   * without Basin. `GET /health/deadman` always answers. The rest is off until
+   * set: who a notice goes to (addresses, alert destination ids), the
+   * heartbeat URL (a secret), and the two timings (minutes; 10 and 60).
+   */
+  DEADMAN_EMAILS?: string;
+  DEADMAN_DESTINATION_IDS?: string;
+  DEADMAN_PING_URL?: string;
+  DEADMAN_STALE_MINUTES?: string | number;
+  DEADMAN_REPEAT_MINUTES?: string | number;
 }
 
 /**
@@ -1092,12 +1104,43 @@ async function handleRead(
 // --- Cron ---
 
 /**
- * The once-a-minute cron: alerts, the Supabase pull (#164) and the Basin spill
- * replay (#166), side by side. Each has its own try/catch, so one failing or
- * overrunning never stops the others.
+ * The once-a-minute cron: alerts, the Supabase pull (#164), the Basin spill
+ * replay (#166) and the dead-man check, side by side. Each has its own
+ * try/catch, so one failing or overrunning never stops the others.
  */
 export async function scheduled(env: Env): Promise<void> {
-  await Promise.all([alertsTick(env), supabasePullTick(env), basinSpillReplayTick(env)]);
+  const alerts = alertsTick(env);
+  await Promise.all([alerts, supabasePullTick(env), basinSpillReplayTick(env), deadmanTick(env, alerts)]);
+}
+
+/**
+ * How long the dead-man check waits for this tick's alert evaluation before
+ * running without it. The evaluation's outcome only words the notice; the
+ * check itself reads D1, so an evaluation that hangs can't hold it back.
+ */
+export const DEADMAN_HINT_WAIT_MS = 20_000;
+
+async function deadmanTick(env: Env, alerts: Promise<TickSummary | null>): Promise<void> {
+  const source = env.ALERTS_SOURCE?.trim() || "log-cannon-alerts";
+  try {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const hint = await Promise.race([
+      alerts,
+      new Promise<undefined>((resolve) => void (timer = setTimeout(() => resolve(undefined), DEADMAN_HINT_WAIT_MS))),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    const tick = await runDeadman(env, {
+      now: () => new Date(),
+      emit: (lines) => sendTelemetry(env, source, lines).catch(warnReportFailed),
+      hint,
+    });
+    if (!tick.status.ok || tick.notice) {
+      const failing = tick.status.checks.filter((c) => !c.ok).map((c) => c.name);
+      console.log(JSON.stringify({ event: "deadman-tick", ok: tick.status.ok, failing, notice: tick.notice, delivered: tick.delivered, ping: tick.ping }));
+    }
+  } catch (e) {
+    console.error(JSON.stringify({ event: "deadman-tick-failed", error: e instanceof Error ? e.message : String(e) }));
+  }
 }
 
 async function basinSpillReplayTick(env: Env): Promise<void> {
@@ -1128,7 +1171,8 @@ async function basinRetentionTick(env: Env): Promise<void> {
   }
 }
 
-async function alertsTick(env: Env): Promise<void> {
+/** The tick's summary, or null when it threw. */
+async function alertsTick(env: Env): Promise<TickSummary | null> {
   const source = env.ALERTS_SOURCE?.trim() || "log-cannon-alerts";
   try {
     const tick = await runAlerts(env, {
@@ -1140,8 +1184,10 @@ async function alertsTick(env: Env): Promise<void> {
       const fired = tick.evaluated.filter((e) => e.wouldSend).length;
       console.log(JSON.stringify({ event: "alerts-tick", mode: tick.mode, skipped: tick.skipped, due: tick.due, errors, fired }));
     }
+    return tick;
   } catch (e) {
     console.error(JSON.stringify({ event: "alerts-tick-failed", error: e instanceof Error ? e.message : String(e) }));
+    return null;
   }
 }
 
@@ -1181,6 +1227,15 @@ export default {
         return errorResponse(405, "Method not allowed");
       }
       return jsonResponse({ status: "ok" });
+    }
+
+    // The dead-man check (src/deadman.ts): 503 when alerting has gone dark.
+    // Unauthenticated like /health, and under its `/health*` route.
+    if (path === "/health/deadman") {
+      if (request.method !== "GET") {
+        return errorResponse(405, "Method not allowed");
+      }
+      return await deadmanResponse(env, new Date());
     }
 
     // Admin API. Must be dispatched before the POST-only gate below, which

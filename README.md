@@ -148,6 +148,7 @@ curl "https://logs.yourdomain.com/api/v1/logs?source=your-key-name&hours=1" -H "
 | `/api/v1/alerts`, `/api/v1/alert-destinations` | various | Alert and destination management |
 | `/v1/keys` | various | Key registry admin API (admin scope) |
 | `/health` | GET | `{"status":"ok"}` |
+| `/health/deadman` | GET | 200 while alerting is alive, 503 when it has gone dark (see [Dead-man check](#dead-man-check)) |
 
 Every read path also answers under `/v2` (`/v2/api/v1/query`), an alias for callers that moved before cutover. Unprefixed `/api/v1/logs` rows carry `timestamp` beside `ts` for v1 callers.
 
@@ -225,9 +226,9 @@ Email goes out as `POST {SAASMAIL_API_URL}/api/send` with a multipart `payload` 
 
 ## Durability
 
-A failed `LOGS` send is retried from one budget per copy (0.5 s, 2 s, 5 s; no retry starts past 12 s; each attempt is cut at 5 s). When the retries run out, the failing batch, the batches behind it and the bodies not yet parsed go, as parsed rows, to one gzipped NDJSON object in `BASIN_SPILL`, keyed `spill/<received_at>/<uuid>.ndjson.gz`. The spill put gets 7 s; a copy still running at 28 s is reported lost. Without a spill bucket, unsent rows are lost and reported.
+A failed `LOGS` send is retried from one budget per copy (0.5 s, 2 s, 5 s; no retry starts past 12 s; each attempt is cut at 5 s). When the retries run out, the failing batch, the batches behind it and the bodies not yet parsed go, as parsed rows, to one gzipped NDJSON object in `BASIN_SPILL`, keyed `spill/<received_at>/<uuid>.ndjson.gz`. The spill gets at least 7 s and, for a request copy, everything left before the 28 s watchdog less 2 s (about 15.5 s after two timed-out sends). Its puts are hedged: a put that hasn't settled in 2.5 s gets another started beside it under a new key, up to 6, and a put R2 refuses outright is retried after a short doubling backoff. The first to land saves the rows; one that lands later leaves a second object, which the replay sends as duplicate ids. `SpillAttempts` on the failure event is how many puts were started, when more than one. A copy still running at 28 s is reported lost. Without a spill bucket, unsent rows are lost and reported.
 
-The cron's spill replay sends objects oldest first (up to 200 per tick, 45 s deadline) and deletes each only once every row went out; a part-sent object is rewritten as its remainder. A tick that did work or saw a backlog writes a `Basin spill replay sent …` summary to `SLOW_REQUEST_SOURCE`, a Warning once the oldest object is past 30 minutes.
+The cron's spill replay sends objects oldest first (up to 200 per tick, 45 s deadline, each send cut at 5 s) and deletes each only once every row went out; a failed or stalled send ends the tick, and a part-sent object is rewritten as its remainder. A tick that did work or saw a backlog writes a `Basin spill replay sent …` summary to `SLOW_REQUEST_SOURCE`, a Warning once the oldest object is past 30 minutes.
 
 Failures are reported on two channels: a `basin-copy-failed` line in Workers Logs and a CLEF event on `SLOW_REQUEST_SOURCE` (`Basin copy failed …`), a Warning when every unsent row was spilled and an Error when any was lost. Alert on the Error:
 
@@ -238,6 +239,31 @@ WHERE source = 'log-cannon-ingest' AND level = 'Error' AND message LIKE '%Basin 
 ```
 
 The failure report's own copy goes straight to the spill when the stream is the problem, so a stream outage is paged when the replay delivers it, not during the outage.
+
+## Dead-man check
+
+Every alert reads Basin, and the evaluator holds a whole tick while Basin trails the evaluation window, so a Basin or Pipelines stall stops every alert at once. The evaluator's own "Alerts held" Warning is written to Basin too. A cron that stops firing is quieter still. The dead-man check says "alerting has gone dark" without Basin. It reads only D1 and the Worker's config:
+
+| Check | Fails when |
+|-------|-----------|
+| `alert-evaluation` | No enabled alert has been evaluated for `DEADMAN_STALE_MINUTES` (or twice the shortest alert interval, if that is longer). Covers a stalled Basin, a failing freshness query, a stuck lease and a dead cron alike. Passes with `ALERTS_MODE = "off"` or no enabled alert. |
+| `ingest-write` | `BASIN_WRITE` isn't `"true"` or the `LOGS` binding is missing, so ingest is answering 2xx and storing nothing. |
+
+It reports three ways. Use at least one that runs outside the Worker, because the notice is sent from the cron and can't report a cron that has stopped.
+
+- **Poll** `GET /health/deadman` from any uptime monitor: 200 while every check passes, 503 otherwise, with each check's `ok` and age in the body. Unauthenticated, like `/health`, and cached for 30 s per isolate.
+- **Heartbeat**: set the `DEADMAN_PING_URL` secret and the cron POSTs to it every minute while healthy, and to the URL + `/fail` otherwise. Point it at a heartbeat monitor that alarms when pings stop (the `/fail` suffix is the common convention).
+- **Notice**: set `DEADMAN_EMAILS` and/or `DEADMAN_DESTINATION_IDS` and the cron sends through the alert delivery code when a check starts failing, every `DEADMAN_REPEAT_MINUTES` while it stays failed, and once when it recovers. A notice nothing accepted is tried again the next minute.
+
+| Var | Default | Description |
+|-----|---------|-------------|
+| `DEADMAN_STALE_MINUTES` | `10` | Minutes without an alert evaluation before `alert-evaluation` fails |
+| `DEADMAN_REPEAT_MINUTES` | `60` | Minutes between notices while a check stays failed |
+| `DEADMAN_EMAILS` | — | Comma-separated addresses for the notice (sent as alert email is) |
+| `DEADMAN_DESTINATION_IDS` | — | Comma-separated alert destination ids for the notice |
+| `DEADMAN_PING_URL` | — | Heartbeat URL. A secret: whoever holds it can keep the monitor quiet |
+
+Alerts don't catch up after a stall: each evaluates its own window ending at the (lagged) present, so an alert whose window is shorter than the gap never looks at part of it. The recovery notice gives the gap's start and end for that reason.
 
 ## Ingest latency
 

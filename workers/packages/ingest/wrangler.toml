@@ -79,6 +79,16 @@ ALERTS_SOURCE = "log-cannon-alerts"
 # binding). Keys with retention_days = 0 get the default window.
 BASIN_RETENTION_MODE = "off"
 BASIN_RETENTION_DEFAULT_DAYS = "30"
+# Dead-man check (src/deadman.ts), on the same cron and at GET /health/deadman:
+# is alerting itself alive, said without Basin. It fails when no enabled alert
+# has been evaluated for DEADMAN_STALE_MINUTES (a stalled Basin holds every
+# tick) or when ingest has no store. Poll /health/deadman from outside, and/or
+# set the DEADMAN_PING_URL secret for a per-minute heartbeat (URL, or URL/fail),
+# and/or name who gets a notice: DEADMAN_EMAILS (comma-separated) and
+# DEADMAN_DESTINATION_IDS (alert destination ids). With none set, the check
+# still runs and /health/deadman still answers.
+DEADMAN_STALE_MINUTES = "10"
+DEADMAN_REPEAT_MINUTES = "60"
 # Supabase platform-log pull (refs #164), on the same cron: "ref=source,…"
 # for each project, written to the Basin stream as format = 'supabase'. Empty
 # is a no-op. Needs BASIN_WRITE on and the SUPABASE_ACCESS_TOKEN secret.
@@ -176,6 +186,12 @@ ALERT_FROM_EMAIL = "alerts@redleg.dev"
 # "delete" (and setting BASIN_CATALOG_TOKEN) is a deliberate decision.
 BASIN_RETENTION_MODE = "off"
 BASIN_RETENTION_DEFAULT_DAYS = "30"
+# Dead-man check (src/deadman.ts). Who gets the notice (DEADMAN_EMAILS,
+# DEADMAN_DESTINATION_IDS) is deliberately not set here: this repo is public.
+# Like SUPABASE_PULL_PROJECTS they are vars set on the deployed Worker and
+# kept by keep_vars. DEADMAN_PING_URL is a secret.
+DEADMAN_STALE_MINUTES = "10"
+DEADMAN_REPEAT_MINUTES = "60"
 # Supabase pull (refs #164). SUPABASE_PULL_PROJECTS is deliberately not set
 # here: its "ref=source" pairs name projects and this repo is public. It is a
 # var set on the deployed Worker, kept across deploys by keep_vars below. The
