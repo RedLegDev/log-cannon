@@ -29,7 +29,7 @@
 // because nothing in here can report a cron or a Worker that has stopped.
 
 import { alertsMode } from "./alerts/evaluate";
-import { basinWriteEnabled, type LogStream } from "./basin";
+import { basinWriteEnabled, within, type LogStream } from "./basin";
 
 export interface DeadmanEnv {
   KEYS_DB: D1Database;
@@ -75,9 +75,18 @@ export interface DeadmanStatus {
  */
 export const LOOKBACK_MARGIN_MS = 3_600_000;
 
-/** Every check, from D1 and the Worker's config alone. Throws if D1 does. */
+/**
+ * Longest the D1 reads may take together. A D1 that hangs is an outage too,
+ * and without a limit the heartbeat would never be sent and a poll would
+ * never be answered or cached.
+ */
+export const STATUS_TIMEOUT_MS = 4_000;
+/** Mutable so a test can run the limit without waiting. */
+export const deadmanTiming = { statusTimeoutMs: STATUS_TIMEOUT_MS };
+
+/** Every check, from D1 and the Worker's config alone. Throws if D1 does, or takes too long. */
 export async function deadmanStatus(env: DeadmanEnv, now: Date): Promise<DeadmanStatus> {
-  const checks = [await alertEvaluationCheck(env, now), ingestWriteCheck(env)];
+  const checks = [await within(alertEvaluationCheck(env, now), deadmanTiming.statusTimeoutMs, "D1 read"), ingestWriteCheck(env)];
   return { ok: checks.every((c) => c.ok), checkedAt: now.toISOString(), checks };
 }
 
@@ -108,7 +117,10 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
   const since = good
     ? `The newest evaluation that didn't error was at ${good.evaluated_at}`
     : `No evaluation in the last ${Math.round(lookbackMs / 60_000)} minutes ended without an error`;
-  const erroring = f.newest_run && f.newest_run > (good?.evaluated_at ?? "") ? ` Alerts are still being run (newest at ${f.newest_run}) and every run since has errored.` : "";
+  // Only a run newer than the newest good one, or with none, inside the
+  // lookback: an old `last_run_at` after a long hold is not a run that errored.
+  const floor = good?.evaluated_at ?? new Date(now.getTime() - lookbackMs).toISOString();
+  const erroring = f.newest_run && f.newest_run > floor ? ` Alerts are still being run (newest at ${f.newest_run}) and every run since has errored.` : "";
   return {
     name,
     ok,

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAlerts, type AlertsEnv } from "../src/alerts/evaluate";
 import { insertAlert, recordEvaluation } from "../src/alerts/store";
 import { scheduled } from "../src/index";
-import { HEALTH_CACHE_MS, __resetDeadmanCache, deadmanResponse, deadmanStatus, runDeadman, type DeadmanEnv } from "../src/deadman";
+import { HEALTH_CACHE_MS, __resetDeadmanCache, deadmanResponse, deadmanStatus, deadmanTiming, runDeadman, type DeadmanEnv } from "../src/deadman";
 
 const NOW = new Date("2026-12-16T15:00:00.000Z");
 const at = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
@@ -228,6 +228,30 @@ describe("runDeadman (the heartbeat)", () => {
     expect(t.status).toMatchObject({ ok: false, checks: [{ name: "state", ok: false }] });
     expect(calls.map((c) => c.url)).toEqual(["https://beat.example.com/abc123/fail"]);
     expect(error.mock.calls.some((c) => String(c[0]).includes("deadman-status-failed"))).toBe(true);
+  });
+
+  it("a D1 that hangs is cut and reported as failing, on the heartbeat and the poll", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const hung = { prepare: () => ({ first: () => new Promise(() => {}), bind: () => ({ first: () => new Promise(() => {}) }) }) } as unknown as D1Database;
+    deadmanTiming.statusTimeoutMs = 20;
+    try {
+      const t = await beat("https://beat.example.com/abc123", NOW, baseEnv({ KEYS_DB: hung }));
+      expect(t.status.checks[0].detail).toContain("D1 read timed out after 20 ms");
+      expect(calls[0].url).toBe("https://beat.example.com/abc123/fail");
+      expect((await deadmanResponse(baseEnv({ KEYS_DB: hung }), NOW)).status).toBe(503);
+    } finally {
+      deadmanTiming.statusTimeoutMs = 4_000;
+    }
+  });
+
+  it("doesn't call a long hold 'erroring': an old last run is not a run that errored", async () => {
+    const id = await addAlert();
+    await ranAt(id, at(-75));
+    const held = check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation");
+    expect(held.ok).toBe(false);
+    expect(held.detail).not.toContain("errored");
+    await ranAt(id, at(-1), "error");
+    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation").detail).toContain("every run since has errored");
   });
 
   it("a heartbeat that fails is logged and never throws", async () => {
