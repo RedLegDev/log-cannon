@@ -177,6 +177,27 @@ describe("deadmanStatus", () => {
     expect(check(await deadmanStatus(baseEnv({ DEADMAN_STALE_MINUTES: "soon" }), NOW), "alert-evaluation").staleAfterSeconds).toBe(600);
   });
 
+  it("one broken short-interval alert beside healthy slower ones isn't alerting gone dark", async () => {
+    const hourly = await addAlert({ interval_seconds: 3600 });
+    const broken = await addAlert({ name: "Broken" });
+    await ranAt(hourly, at(-50));
+    for (let m = -30; m <= 0; m++) await ranAt(broken, at(m), "error");
+    // Judged by the hourly alert's limit: good evaluations an hour apart are expected.
+    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: true, staleAfterSeconds: 7200 });
+    // Once the hourly one errors too, nothing evaluates cleanly and the short limit applies.
+    await ranAt(hourly, at(10), "error");
+    expect(check(await deadmanStatus(baseEnv(), at(10)), "alert-evaluation")).toMatchObject({ ok: false, staleAfterSeconds: 600 });
+  });
+
+  it("can fail for alerts that run daily: the lookback reaches past the limit", async () => {
+    const id = await addAlert({ interval_seconds: 86_400 }, at(-10 * 24 * 60));
+    await ranAt(id, at(-47 * 60));
+    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: true, staleAfterSeconds: 172_800 });
+    expect(check(await deadmanStatus(baseEnv(), at(2 * 60)), "alert-evaluation")).toMatchObject({ ok: false, ageSeconds: 49 * 3600 });
+    // And with no good evaluation anywhere in the lookback.
+    expect((await deadmanStatus(baseEnv(), at(30 * 24 * 60))).ok).toBe(false);
+  });
+
   it("fails ingest-write when BASIN_WRITE is off or the stream isn't bound", async () => {
     expect((await deadmanStatus(baseEnv(), NOW)).ok).toBe(true);
     for (const over of [{ BASIN_WRITE: "false" }, { BASIN_WRITE: undefined }, { LOGS: undefined }]) {
@@ -300,8 +321,8 @@ describe("runDeadman", () => {
     const recovered = await run(e, at(76));
     expect(recovered).toMatchObject({ notice: "recovered", delivered: 2 });
     const done = JSON.parse(calls[4].body);
-    expect(done.subject).toBe("Log Cannon dead-man: alerting is running again");
-    expect(done.bodyText).toContain(`Alerting was stopped from ${at(-11).toISOString()} to ${at(76).toISOString()}`);
+    expect(done.subject).toBe("Log Cannon dead-man: every check passes again");
+    expect(done.bodyText).toContain(`A check was failing from ${at(-11).toISOString()} to ${at(76).toISOString()}`);
     expect(await alarmRow()).toBeNull();
     expect((await run(e, at(77))).notice).toBeUndefined();
     expect(calls).toHaveLength(6);
@@ -413,7 +434,7 @@ describe("runDeadman", () => {
     // The next tick says it recovered, once.
     expect(await run(e, at(2))).toMatchObject({ notice: "recovered", delivered: 1 });
     expect((await run(e, at(3))).notice).toBeUndefined();
-    expect(JSON.parse(calls[1].body).subject).toBe("Log Cannon dead-man: alerting is running again");
+    expect(JSON.parse(calls[1].body).subject).toBe("Log Cannon dead-man: every check passes again");
     expect(await alarmRow()).toBeNull();
   });
 
@@ -430,6 +451,59 @@ describe("runDeadman", () => {
     expect(t.notice).toBeUndefined();
     expect(await alarmRow()).not.toBeNull();
     expect(calls).toHaveLength(1);
+  });
+
+  it("turning alerts off while the alarm is up isn't reported as alerting running again", async () => {
+    const id = await addAlert();
+    await ranAt(id, at(-20));
+    const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
+    expect((await run(e, NOW)).notice).toBe("raised");
+    expect((await run({ ...e, ALERTS_MODE: "off" }, at(1))).notice).toBe("recovered");
+    const mail = JSON.parse(calls[1].body);
+    expect(mail.subject).toBe("Log Cannon dead-man: every check passes again");
+    expect(mail.bodyText).toContain("passes only because there is nothing to watch");
+    expect(mail.bodyText).toContain("no alert is running");
+    expect(mail.bodyText).not.toContain("check those sources by hand");
+  });
+
+  it("an accepted notice is marked sent before the Basin record, so a record that never lands doesn't resend it", async () => {
+    await lastRan(20);
+    const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
+    const deps = { now: () => NOW, emit: () => Promise.reject(new Error("cut mid-emit")), fetch: (async () => new Response("ok")) as typeof fetch };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await runDeadman(e, deps);
+    expect((await alarmRow())?.expires_at).toBe(at(60).getTime());
+    expect((await run(e, at(1))).notice).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  it("a new failure before the recovery notice was accepted is raised as new, with its own start", async () => {
+    const id = await addAlert();
+    await ranAt(id, at(-20));
+    const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
+    expect((await run(e, NOW)).notice).toBe("raised");
+    await ranAt(id, at(1));
+    respond = () => new Response("mail down", { status: 503 });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await run(e, at(2))).toMatchObject({ notice: "recovered", delivered: 0 });
+    expect(await run(e, at(3))).toMatchObject({ notice: "recovered", delivered: 0 });
+    expect((await alarmRow())?.holder).toBe(at(-20).toISOString());
+    // Dark again, half an hour on, with the recovery never delivered.
+    respond = () => new Response("ok");
+    const again = await run(e, at(31));
+    expect(again).toMatchObject({ notice: "raised", delivered: 1 });
+    expect(await alarmRow()).toEqual({ holder: at(1).toISOString(), expires_at: at(91).getTime() });
+    expect(JSON.parse(calls.at(-1)!.body).subject).toBe("Log Cannon dead-man: alerting has stopped");
+  });
+
+  it("logs a destination lookup that fails once, as what it was", async () => {
+    await lastRan(20);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const real = env.KEYS_DB;
+    const db = { prepare: (q: string) => { if (q.includes("alert_destinations")) throw new Error("D1_ERROR: lookup"); return real.prepare(q); } } as unknown as D1Database;
+    await run(baseEnv({ KEYS_DB: db, DEADMAN_DESTINATION_IDS: "d1" }), NOW);
+    const failed = error.mock.calls.map((c) => String(c[0])).find((l) => l.includes("deadman-notice-failed"))!;
+    expect(JSON.parse(failed).attempts).toEqual([{ target: "destinations", ok: false, error: "D1_ERROR: lookup" }]);
   });
 
   it("says the queries are erroring when the tick ran and every evaluation failed", async () => {
@@ -468,6 +542,7 @@ describe("runDeadman", () => {
     await lastRan(1);
     const t = await run(baseEnv({ BASIN_WRITE: "false", DEADMAN_EMAILS: "oncall@example.com" }), NOW);
     expect(t).toMatchObject({ notice: "raised", delivered: 1 });
+    expect(JSON.parse(calls[0].body).subject).toBe("Log Cannon dead-man: ingest is storing nothing");
     expect(JSON.parse(calls[0].body).bodyText).toContain("ingest is answering 2xx and storing nothing");
     expect(emitted[0].Failing).toEqual(["ingest-write"]);
   });
@@ -550,7 +625,10 @@ describe("GET /health/deadman", () => {
     expect(prepare).toHaveBeenCalledTimes(1);
   });
 
-  it("is routed, unauthenticated and GET-only", async () => {
+  it("is routed, unauthenticated, and answers GET and HEAD only", async () => {
+    const head = await SELF.fetch("https://logs.example.com/health/deadman", { method: "HEAD" });
+    expect(head.status).toBe(503);
+    expect(await head.text()).toBe("");
     // The test Worker has no stream bound, so ingest-write fails: a 503 with a body.
     const res = await SELF.fetch("https://logs.example.com/health/deadman");
     expect(res.status).toBe(503);

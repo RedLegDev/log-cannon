@@ -1232,10 +1232,12 @@ export default {
     // The dead-man check (src/deadman.ts): 503 when alerting has gone dark.
     // Unauthenticated like /health, and under its `/health*` route.
     if (path === "/health/deadman") {
-      if (request.method !== "GET") {
+      // HEAD too: it is the default probe of several uptime monitors.
+      if (request.method !== "GET" && request.method !== "HEAD") {
         return errorResponse(405, "Method not allowed");
       }
-      return await deadmanResponse(env, new Date());
+      const res = await deadmanResponse(env, new Date());
+      return request.method === "HEAD" ? new Response(null, { status: res.status, headers: res.headers }) : res;
     }
 
     // Admin API. Must be dispatched before the POST-only gate below, which

@@ -172,8 +172,8 @@ export const COPY_DEADLINE_MS = 20_000;
  * Shortest total a copy's spill (gzip finish and R2 puts) gets. Without a
  * bound, an R2 put that stalls holds the copy until the runtime cancels
  * `waitUntil`, and its rows go with nothing reported (seen 2026-10-26 01:59,
- * refs #175). 20 s of sends + 7 s of spill fits `waitUntil`'s ~30 s; the
- * spill is the only step that saves the rows. On 2026-10-28 one row was lost
+ * refs #175). The spill is the only step that saves the rows, and 7 s is
+ * what it gets after a copy that ran its sends to the 20 s deadline. On 2026-10-28 one row was lost
  * to the earlier 3 s limit during a Pipelines slowdown (refs #166, #169).
  *
  * A request copy gets more when its sends ended early: everything left before
@@ -233,9 +233,9 @@ export const SPILL_MAX_IN_FLIGHT = 3;
 
 /**
  * Longest a whole request copy may run before `copyToBasin` reports it lost:
- * the copy deadline and the first spill attempt (27 s) plus the parse. The
- * copy starts at once, so 28 s leaves ~2 s of `waitUntil`'s ~30 s for the
- * report. The spill is held to `SPILL_RESERVE_MS` short of this, timed from
+ * the sends' 20 s deadline and the spill's shortest total (27 s) plus the
+ * parse. The copy starts at once, so 28 s leaves ~2 s of `waitUntil`'s ~30 s
+ * for the report. The spill is held to `SPILL_RESERVE_MS` short of this, timed from
  * when `writeCopy` began, which is no later than the watchdog's start.
  * Anything that still hangs is at least reported rather than cancelled
  * silently.

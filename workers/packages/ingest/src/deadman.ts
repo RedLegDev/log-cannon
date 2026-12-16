@@ -80,6 +80,8 @@ export interface DeadmanCheck {
    * never clears an alarm.
    */
   settling?: boolean;
+  /** Passing because nothing is there to watch: alerts are off, or none is enabled. */
+  unwatched?: boolean;
   /** One plain sentence. Internal: not served on `/health/deadman`. */
   detail: string;
 }
@@ -94,9 +96,10 @@ interface EnabledAlert {
   interval_seconds: number;
   updated_at: string;
   last_run_at: string | null;
+  last_status: string | null;
 }
 
-/** How far back the newest good evaluation is looked for; past it, the age reads as this. */
+/** How far back, at least, the newest good evaluation is looked for; past the lookback, the age reads as it. */
 export const EVALUATION_LOOKBACK_MS = 24 * 3_600_000;
 
 /** Every check, from D1 and the Worker's config alone. Throws if D1 does. */
@@ -108,11 +111,11 @@ export async function deadmanStatus(env: DeadmanEnv, now: Date): Promise<Deadman
 async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<DeadmanCheck> {
   const name = "alert-evaluation";
   const mode = alertsMode(env.ALERTS_MODE);
-  if (mode === "off") return { name, ok: true, detail: "ALERTS_MODE is off, so there is nothing to watch." };
+  if (mode === "off") return { name, ok: true, unwatched: true, detail: "ALERTS_MODE is off, so there is nothing to watch." };
   const enabled = (
-    await env.KEYS_DB.prepare("SELECT interval_seconds, updated_at, last_run_at FROM alerts WHERE enabled = 1").all<EnabledAlert>()
+    await env.KEYS_DB.prepare("SELECT interval_seconds, updated_at, last_run_at, last_status FROM alerts WHERE enabled = 1").all<EnabledAlert>()
   ).results;
-  if (!enabled.length) return { name, ok: true, detail: "No alert is enabled, so there is nothing to watch." };
+  if (!enabled.length) return { name, ok: true, unwatched: true, detail: "No alert is enabled, so there is nothing to watch." };
   const staleFloor = minutes(env.DEADMAN_STALE_MINUTES, DEFAULT_STALE_MINUTES) * 60;
   // An alert just created, edited or switched back on isn't expected to have
   // run yet, so it is left out until it has had its own limit. Only that
@@ -131,11 +134,17 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
     };
   }
   // Twice the shortest interval, so a deployment whose only alerts run hourly
-  // isn't stale between runs.
-  const staleAfterSeconds = Math.max(staleFloor, 2 * Math.min(...established.map((a) => a.interval_seconds)));
+  // isn't stale between runs. The shortest among alerts whose last run didn't
+  // error: one broken minutely alert beside healthy hourly ones leaves good
+  // evaluations an hour apart, and that is alerting working. When every alert
+  // errors, all of them count, which is the failing-Basin-SQL case.
+  const clean = established.filter((a) => a.last_status !== "error");
+  const staleAfterSeconds = Math.max(staleFloor, 2 * Math.min(...(clean.length ? clean : established).map((a) => a.interval_seconds)));
   // An evaluation that errored doesn't count: with Basin SQL failing, every
-  // alert still "runs" each interval and none of them can fire.
-  const lookback = now.getTime() - EVALUATION_LOOKBACK_MS;
+  // alert still "runs" each interval and none of them can fire. The lookback
+  // reaches past the limit, or daily alerts could never read as stale.
+  const lookbackMs = Math.max(EVALUATION_LOOKBACK_MS, staleAfterSeconds * 1000 + 3_600_000);
+  const lookback = now.getTime() - lookbackMs;
   const good = await env.KEYS_DB.prepare(
     "SELECT evaluated_at FROM alert_evaluations WHERE evaluated_at > ? AND status != 'error' ORDER BY evaluated_at DESC LIMIT 1",
   )
@@ -151,7 +160,7 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
   const ok = ageSeconds <= staleAfterSeconds;
   const since = good
     ? `The newest evaluation that didn't error was at ${good.evaluated_at}`
-    : `No evaluation in the last ${EVALUATION_LOOKBACK_MS / 3_600_000} hours ended without an error`;
+    : `No evaluation in the last ${Math.round(lookbackMs / 3_600_000)} hours ended without an error`;
   const newestRun = enabled.reduce((m, a) => (a.last_run_at && a.last_run_at > m ? a.last_run_at : m), "");
   const erroring = newestRun > (good?.evaluated_at ?? "") ? ` Alerts are still being run (newest at ${newestRun}) and every run since has errored.` : "";
   return {
@@ -262,8 +271,10 @@ export interface DeadmanTick {
  * The alarm's state: a `cron_leases` row named for it, present while a check
  * is failing, so the table needs no new column. `holder` is when the failure
  * began (the last good evaluation, when that is what failed) and `expires_at`
- * when the next notice is due: 0 until the first one has been accepted.
+ * when the next notice is due: 0 until the first one has been accepted, and
+ * `RECOVERY_PENDING` once the checks pass and the recovery notice is owed.
  */
+const RECOVERY_PENDING = -1;
 const ALARM = "deadman-alarm";
 /** The lease a tick holds while it reads that row, sends and writes it back. */
 const NOTICE_LEASE = "deadman-notice";
@@ -316,22 +327,30 @@ async function notify(env: DeadmanEnv, deps: DeadmanDeps, status: DeadmanStatus,
   const repeatMs = minutes(env.DEADMAN_REPEAT_MINUTES, DEFAULT_REPEAT_MINUTES) * 60_000;
   const hasTargets = list(env.DEADMAN_EMAILS).length + list(env.DEADMAN_DESTINATION_IDS).length > 0;
 
-  const send = async (kind: NonNullable<DeadmanTick["notice"]>, since: string): Promise<boolean> => {
+  /**
+   * Send one notice. `commit` writes the alarm's new state once a delivery
+   * was accepted, and runs before the Basin record: with Basin down that
+   * write spends seconds on retries, and an invocation cut during it must not
+   * leave an accepted notice looking unsent, to be sent again every minute.
+   */
+  const send = async (kind: NonNullable<DeadmanTick["notice"]>, since: string, commit: () => Promise<unknown>): Promise<boolean> => {
     tick.notice = kind;
     console.warn(JSON.stringify({ event: "deadman-alarm", kind, since, checks: status.checks }));
-    let accepted = true;
     if (hasTargets) {
       const result = await deliverNotice(env, kind, status, since, now, deps.hint, doFetch);
       tick.delivered = result.delivered;
-      accepted = result.delivered > 0;
-      if (!accepted) console.error(JSON.stringify({ event: "deadman-notice-failed", kind, attempts: result.attempts }));
+      if (result.delivered === 0) {
+        console.error(JSON.stringify({ event: "deadman-notice-failed", kind, attempts: result.attempts }));
+        return false;
+      }
     }
-    // After the delivery, never before it: with Basin down this write spends
-    // seconds on retries before it spills. And only for a notice that counted,
-    // so one that is retried every minute doesn't write a row each time.
-    if (accepted) await deps.emit([noticeCLEF(kind, status, since, now)]);
-    return accepted;
+    await commit();
+    // Only for a notice that counted, so one that is retried every minute
+    // doesn't write a row each time.
+    await deps.emit([noticeCLEF(kind, status, since, now)]);
+    return true;
   };
+  const setDue = (at: number) => db.prepare("UPDATE cron_leases SET expires_at = ? WHERE name = ?").bind(at, ALARM).run();
 
   // One tick at a time from the read to the write. A tick that finds the
   // lease held leaves the alarm to the next one.
@@ -340,19 +359,26 @@ async function notify(env: DeadmanEnv, deps: DeadmanDeps, status: DeadmanStatus,
   try {
     let alarm = await db.prepare("SELECT holder, expires_at FROM cron_leases WHERE name = ?").bind(ALARM).first<{ holder: string; expires_at: number }>();
     if (!status.ok) {
+      if (alarm?.expires_at === RECOVERY_PENDING) {
+        // Failing again before the last recovery notice was accepted. This is
+        // a new failure with its own start, not the old one continuing.
+        await db.prepare("DELETE FROM cron_leases WHERE name = ?").bind(ALARM).run();
+        alarm = null;
+      }
       if (!alarm) {
         // Recorded before the notice is sent, so a notice nothing accepts is
         // tried again next tick with the same start time.
         alarm = { holder: failingSince(status, now), expires_at: 0 };
         await db.prepare("INSERT INTO cron_leases (name, holder, expires_at) VALUES (?, ?, 0) ON CONFLICT(name) DO NOTHING").bind(ALARM, alarm.holder).run();
       }
-      if (alarm.expires_at <= now.getTime() && (await send(alarm.expires_at === 0 ? "raised" : "repeat", alarm.holder))) {
-        await db.prepare("UPDATE cron_leases SET expires_at = ? WHERE name = ?").bind(now.getTime() + repeatMs, ALARM).run();
+      if (alarm.expires_at <= now.getTime()) {
+        await send(alarm.expires_at === 0 ? "raised" : "repeat", alarm.holder, () => setDue(now.getTime() + repeatMs));
       }
     } else if (alarm && !status.checks.some((c) => c.settling)) {
-      // Sent before the row goes, so a recovery notice nothing accepted is
-      // tried again next tick rather than dropped.
-      if (await send("recovered", alarm.holder)) await db.prepare("DELETE FROM cron_leases WHERE name = ?").bind(ALARM).run();
+      // The row goes only once the notice was accepted, so a recovery notice
+      // nothing accepted is tried again next tick rather than dropped.
+      const sent = await send("recovered", alarm.holder, () => db.prepare("DELETE FROM cron_leases WHERE name = ?").bind(ALARM).run());
+      if (!sent && alarm.expires_at !== RECOVERY_PENDING) await setDue(RECOVERY_PENDING);
     }
   } finally {
     await releaseLease(db, NOTICE_LEASE, holder).catch(() => {});
@@ -389,11 +415,13 @@ async function ping(url: string, status: DeadmanStatus, doFetch: typeof fetch): 
   }
 }
 
-const SUBJECTS = {
-  raised: "Log Cannon dead-man: alerting has stopped",
-  repeat: "Log Cannon dead-man: alerting is still stopped",
-  recovered: "Log Cannon dead-man: alerting is running again",
-} as const;
+/** The subject line, named for what is failing; alerting first, as the wider loss. */
+function subject(kind: NonNullable<DeadmanTick["notice"]>, status: DeadmanStatus): string {
+  if (kind === "recovered") return "Log Cannon dead-man: every check passes again";
+  const still = kind === "repeat";
+  if (status.checks.some((c) => !c.ok && c.name !== "ingest-write")) return `Log Cannon dead-man: alerting ${still ? "is still stopped" : "has stopped"}`;
+  return `Log Cannon dead-man: ingest is ${still ? "still " : ""}storing nothing`;
+}
 
 /** Why alerting is dark, from this tick's evaluation, in a sentence. */
 function cause(hint: AlertsHint | null | undefined): string {
@@ -423,7 +451,12 @@ async function deliverNotice(
   const failing = status.checks.filter((c) => !c.ok);
   const description =
     kind === "recovered"
-      ? `Every check passes again. Alerting was stopped from ${since} to ${now.toISOString()}. Alerts with a window shorter than that gap never looked at part of it, so check those sources by hand.`
+      ? [
+          `Every check passes again. A check was failing from ${since} to ${now.toISOString()}.`,
+          status.checks.some((c) => c.unwatched)
+            ? "Alert evaluation passes only because there is nothing to watch (alerts are off, or none is enabled): no alert is running."
+            : "If alert evaluation was what failed, alerts with a window shorter than that gap never looked at part of it, so check those sources by hand.",
+        ].join(" ")
       : [
           ...failing.map((c) => c.detail),
           failing.some((c) => c.name === "alert-evaluation") ? cause(hint) : "",
@@ -436,7 +469,7 @@ async function deliverNotice(
   const destinationIds = list(env.DEADMAN_DESTINATION_IDS);
   const alert: AlertRow = {
     id: "deadman",
-    name: SUBJECTS[kind],
+    name: subject(kind, status),
     description,
     query: "(none: this check reads alert run times in D1 and the Worker's config, not Basin)",
     condition: "every check ok",
@@ -444,7 +477,7 @@ async function deliverNotice(
     cooldown_seconds: 0,
     recipients: JSON.stringify(list(env.DEADMAN_EMAILS)),
     destination_ids: JSON.stringify(destinationIds),
-    subject: SUBJECTS[kind],
+    subject: subject(kind, status),
     enabled: 1,
     created_at: since,
     updated_at: since,
@@ -469,14 +502,13 @@ async function deliverNotice(
   // `deliverAlert` sends to destinations or, with none, to recipients. Here
   // both lists are targets, so each gets its own call.
   if (destinationIds.length) {
-    let destinations: Awaited<ReturnType<typeof destinationsByIds>> = [];
     try {
-      destinations = await destinationsByIds(env.KEYS_DB, destinationIds);
+      const destinations = await destinationsByIds(env.KEYS_DB, destinationIds);
+      if (destinations.length) merge(await deliverAlert(env, { ...alert, recipients: "[]" }, destinations, row, now, doFetch));
+      else result.attempts.push({ target: "destinations", ok: false, error: "no DEADMAN_DESTINATION_IDS destination was found" });
     } catch (e) {
       result.attempts.push({ target: "destinations", ok: false, error: e instanceof Error ? e.message : String(e) });
     }
-    if (destinations.length) merge(await deliverAlert(env, { ...alert, recipients: "[]" }, destinations, row, now, doFetch));
-    else result.attempts.push({ target: "destinations", ok: false, error: "no DEADMAN_DESTINATION_IDS destination was found" });
   }
   if (list(env.DEADMAN_EMAILS).length) merge(await deliverAlert(env, { ...alert, destination_ids: "[]" }, [], row, now, doFetch));
   return result;
@@ -487,7 +519,7 @@ function noticeCLEF(kind: NonNullable<DeadmanTick["notice"]>, status: DeadmanSta
   return JSON.stringify({
     "@t": now.toISOString(),
     "@l": kind === "recovered" ? "Information" : "Error",
-    "@m": `${SUBJECTS[kind]} (since ${since})`,
+    "@m": `${subject(kind, status)} (since ${since})`,
     "@mt": "Dead-man {State}: alerting checks {Failing}",
     State: kind,
     Since: since,

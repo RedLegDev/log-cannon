@@ -148,7 +148,7 @@ curl "https://logs.yourdomain.com/api/v1/logs?source=your-key-name&hours=1" -H "
 | `/api/v1/alerts`, `/api/v1/alert-destinations` | various | Alert and destination management |
 | `/v1/keys` | various | Key registry admin API (admin scope) |
 | `/health` | GET | `{"status":"ok"}` |
-| `/health/deadman` | GET | 200 while alerting is alive, 503 when it has gone dark (see [Dead-man check](#dead-man-check)) |
+| `/health/deadman` | GET, HEAD | 200 while alerting is alive, 503 when it has gone dark (see [Dead-man check](#dead-man-check)) |
 
 Every read path also answers under `/v2` (`/v2/api/v1/query`), an alias for callers that moved before cutover. Unprefixed `/api/v1/logs` rows carry `timestamp` beside `ts` for v1 callers.
 
@@ -246,12 +246,12 @@ Every alert reads Basin, and the evaluator holds a whole tick while Basin trails
 
 | Check | Fails when |
 |-------|-----------|
-| `alert-evaluation` | No alert evaluation has ended without an error for `DEADMAN_STALE_MINUTES` (or twice the shortest alert interval, if that is longer). Covers a stalled Basin, failing Basin queries, a stuck lease and a dead cron alike. An alert just created, edited or switched on is left out until it has had the same limit; the other alerts still count, so editing one during an outage changes nothing. Passes with `ALERTS_MODE = "off"` or no enabled alert. |
+| `alert-evaluation` | No alert evaluation has ended without an error for `DEADMAN_STALE_MINUTES` (or twice the shortest interval among alerts whose last run didn't error, if that is longer). Covers a stalled Basin, failing Basin queries, a stuck lease and a dead cron alike. An alert just created, edited or switched on is left out until it has had the same limit; the other alerts still count, so editing one during an outage changes nothing. Passes with `ALERTS_MODE = "off"` or no enabled alert. |
 | `ingest-write` | `BASIN_WRITE` isn't `"true"` or the `LOGS` binding is missing, so ingest is answering 2xx and storing nothing. |
 
 It reports three ways. Use at least one that runs outside the Worker, because the notice is sent from the cron and keeps its state in D1, so it can't report a cron that has stopped or a D1 outage.
 
-- **Poll** `GET /health/deadman` from any uptime monitor: 200 while every check passes, 503 otherwise, with each check's `ok` and age in the body. Unauthenticated, like `/health`, and cached for 30 s per isolate.
+- **Poll** `GET /health/deadman` from any uptime monitor: 200 while every check passes, 503 otherwise, with each check's `ok` and age in the body. `HEAD` gets the same status with no body. Unauthenticated, like `/health`, and cached for 30 s per isolate.
 - **Heartbeat**: set the `DEADMAN_PING_URL` secret and the cron POSTs to it every minute while healthy, and to the same URL with `/fail` added to its path otherwise (a D1 outage included). Point it at a heartbeat monitor that alarms when pings stop (the `/fail` suffix is the common convention).
 - **Notice**: set `DEADMAN_EMAILS` and/or `DEADMAN_DESTINATION_IDS` and the cron sends through the alert delivery code when a check starts failing, every `DEADMAN_REPEAT_MINUTES` while it stays failed, and once when it recovers. A notice nothing accepted is tried again the next minute.
 
