@@ -219,11 +219,13 @@ export const SPILL_RETRY_MIN_MS = 1_000;
  */
 export const SPILL_ERROR_BACKOFF_MS = 250;
 
-/** The most that backoff grows to, so an R2 error burst that ends inside the
- * spill's limit is still met by a put, not by a wait that outlasts it. */
+/** The most that backoff grows to, so the six puts are spread over about
+ * 4 s of an R2 error burst and none waits out the spill's limit. A burst
+ * that outlasts all six still loses the rows. */
 export const SPILL_ERROR_BACKOFF_MAX_MS = 1_000;
 
-/** Most puts one spill starts. Bounds the R2 writes a stall can cost. */
+/** Most puts one spill starts. Bounds the R2 writes a stall can cost. Only
+ * reached through refusals: puts that stall stop at `SPILL_MAX_IN_FLIGHT`. */
 export const SPILL_MAX_ATTEMPTS = 6;
 
 /**
@@ -259,8 +261,9 @@ export const TELEMETRY_SPILL_TIMEOUT_MS = 3_000;
  * limit, because the replay has the time and cutting a send that would have
  * landed costs more here: the object stays, the tick ends, and the next tick
  * sends the same rows again. With sends taking 6 to 8 s, a 5 s limit would
- * store a duplicate every minute and never drain the backlog. A send that is
- * truly stalled still ends the tick inside `TICK_DEADLINE_MS`.
+ * store a duplicate every minute and never drain the backlog. The tick's
+ * deadline is checked before each send, not during one, so a send that
+ * stalls just under it ends the tick up to this long after `TICK_DEADLINE_MS`.
  */
 export const REPLAY_SEND_TIMEOUT_MS = 20_000;
 
