@@ -239,8 +239,9 @@ export async function runDeadman(env: DeadmanEnv, deps: DeadmanDeps): Promise<De
       if (!accepted) console.error(JSON.stringify({ event: "deadman-notice-failed", kind, attempts: result.attempts }));
     }
     // After the delivery, never before it: with Basin down this write spends
-    // seconds on retries before it spills.
-    await deps.emit([noticeCLEF(kind, status, since, now)]);
+    // seconds on retries before it spills. And only for a notice that counted,
+    // so one that is retried every minute doesn't write a row each time.
+    if (accepted) await deps.emit([noticeCLEF(kind, status, since, now)]);
     return accepted;
   };
 

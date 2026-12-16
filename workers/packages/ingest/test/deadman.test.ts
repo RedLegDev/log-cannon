@@ -266,6 +266,8 @@ describe("runDeadman", () => {
     expect(await run(e, NOW)).toMatchObject({ notice: "raised", delivered: 0 });
     expect(await alarmRow()).toBeNull();
     expect(error.mock.calls.some((c) => String(c[0]).includes("deadman-notice-failed"))).toBe(true);
+    // Nothing is written to Basin for a notice that will be sent again.
+    expect(emitted).toEqual([]);
 
     respond = () => new Response("ok");
     expect(await run(e, at(1))).toMatchObject({ notice: "raised", delivered: 1 });
@@ -281,6 +283,7 @@ describe("runDeadman", () => {
     respond = () => new Response("ok");
     expect(await run(e, at(63))).toMatchObject({ notice: "recovered", delivered: 1 });
     expect(await alarmRow()).toBeNull();
+    expect(emitted.map((l) => l.State)).toEqual(["raised", "recovered"]);
   });
 
   it("delivers to alert destinations, with the webhook payload alerts use", async () => {
