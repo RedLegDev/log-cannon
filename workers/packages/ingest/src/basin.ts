@@ -301,7 +301,15 @@ export function hedgedPut(put: () => Promise<void>, totalMs: number): Promise<nu
       act();
     };
     const fail = (e: unknown) =>
-      finish(() => reject(Object.assign(e instanceof Error ? e : new Error(String(e)), { attempts })));
+      finish(() => {
+        const error = e instanceof Error ? e : new Error(String(e));
+        try {
+          Object.assign(error, { attempts });
+        } catch {
+          // A frozen error keeps its message and goes without the count.
+        }
+        reject(error);
+      });
     const limit = setTimeout(
       () => fail(inFlight > 0 || lastError === undefined ? new Error(`spill timed out after ${totalMs} ms`) : lastError),
       totalMs,

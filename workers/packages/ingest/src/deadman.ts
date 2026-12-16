@@ -9,10 +9,11 @@
 //
 // This reads only D1 and the Worker's own config, never Basin:
 //
-//   alert-evaluation  the newest `alerts.last_run_at` among enabled alerts.
-//                     Every evaluation moves it and a held or missing tick
-//                     doesn't, so its age is how long alerting has been dark,
-//                     whatever the cause.
+//   alert-evaluation  the newest evaluation, by any alert, that didn't end
+//                     in an error (`alert_evaluations`). A held or missing
+//                     tick records nothing and a failing Basin query records
+//                     an error, so its age is how long alerting has been
+//                     dark, whatever the cause.
 //   ingest-write      `BASIN_WRITE` on and the `LOGS` binding present.
 //                     Without both, ingest answers 2xx and stores nothing.
 //
@@ -27,8 +28,9 @@
 //   DEADMAN_EMAILS /      a notice through the alert delivery code (email or
 //   DEADMAN_DESTINATION_IDS  webhook) when a check starts failing, hourly
 //                         while it stays failed, and once when it recovers.
-//                         It is sent from the cron, so it covers a stalled
-//                         Basin but not a dead cron.
+//                         It is sent from the cron and keeps its state in D1,
+//                         so it covers a stalled Basin but not a dead cron or
+//                         a D1 outage.
 
 import { deliverAlert, type DeliveryEnv, type DeliveryResult } from "./alerts/deliver";
 import { alertsMode } from "./alerts/evaluate";
@@ -62,12 +64,12 @@ function minutes(v: string | number | undefined, fallback: number): number {
 
 const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-export type CheckName = "alert-evaluation" | "ingest-write";
+export type CheckName = "alert-evaluation" | "ingest-write" | "state";
 
 export interface DeadmanCheck {
   name: CheckName;
   ok: boolean;
-  /** Seconds since the newest alert evaluation, when there is one to age. */
+  /** Seconds since the newest alert evaluation that didn't error, when there is one to age. */
   ageSeconds?: number;
   /** The age at which this check fails. */
   staleAfterSeconds?: number;
@@ -83,10 +85,13 @@ export interface DeadmanStatus {
 
 interface AlertFreshness {
   enabled: number;
-  newest: string | null;
-  oldest_created: string | null;
+  newest_run: string | null;
+  newest_change: string | null;
   min_interval: number | null;
 }
+
+/** How far back the newest good evaluation is looked for; past it, the age reads as this. */
+export const EVALUATION_LOOKBACK_MS = 24 * 3_600_000;
 
 /** Every check, from D1 and the Worker's config alone. Throws if D1 does. */
 export async function deadmanStatus(env: DeadmanEnv, now: Date): Promise<DeadmanStatus> {
@@ -99,30 +104,45 @@ async function alertEvaluationCheck(env: DeadmanEnv, now: Date): Promise<Deadman
   const mode = alertsMode(env.ALERTS_MODE);
   if (mode === "off") return { name, ok: true, detail: "ALERTS_MODE is off, so there is nothing to watch." };
   const f = await env.KEYS_DB.prepare(
-    `SELECT count(*) AS enabled, max(last_run_at) AS newest, min(created_at) AS oldest_created,
+    `SELECT count(*) AS enabled, max(last_run_at) AS newest_run, max(updated_at) AS newest_change,
             min(interval_seconds) AS min_interval
        FROM alerts WHERE enabled = 1`,
   ).first<AlertFreshness>();
   if (!f?.enabled) return { name, ok: true, detail: "No alert is enabled, so there is nothing to watch." };
-  // An alert that has never run is aged from when it was created. Twice the
-  // shortest interval, so a deployment whose only alerts run hourly isn't
-  // stale between runs.
-  const reference = Date.parse(f.newest ?? f.oldest_created ?? "");
+  // An evaluation that errored doesn't count: with Basin SQL failing, every
+  // alert still "runs" each interval and none of them can fire.
+  const floor = new Date(now.getTime() - EVALUATION_LOOKBACK_MS).toISOString();
+  const good = await env.KEYS_DB.prepare(
+    "SELECT evaluated_at FROM alert_evaluations WHERE evaluated_at > ? AND status != 'error' ORDER BY evaluated_at DESC LIMIT 1",
+  )
+    .bind(floor)
+    .first<{ evaluated_at: string }>();
+  // Twice the shortest interval, so a deployment whose only alerts run hourly
+  // isn't stale between runs.
   const staleAfterSeconds = Math.max(minutes(env.DEADMAN_STALE_MINUTES, DEFAULT_STALE_MINUTES) * 60, 2 * (f.min_interval ?? 0));
-  if (!Number.isFinite(reference)) {
-    return { name, ok: false, staleAfterSeconds, detail: `${f.enabled} alert(s) are enabled and none has a readable run time.` };
-  }
+  // Aged from the newest good evaluation, or from the newest change to an
+  // enabled alert when that is later: an alert just created or switched back
+  // on gets the same grace before its first run is missed.
+  const newestGood = Date.parse(good?.evaluated_at ?? "");
+  const newestChange = Date.parse(f.newest_change ?? "");
+  const reference = Math.max(
+    Number.isFinite(newestGood) ? newestGood : now.getTime() - EVALUATION_LOOKBACK_MS,
+    Number.isFinite(newestChange) ? newestChange : 0,
+  );
   const ageSeconds = Math.max(0, Math.round((now.getTime() - reference) / 1000));
   const ok = ageSeconds <= staleAfterSeconds;
-  const last = f.newest ? `The newest evaluation was at ${f.newest}` : "No alert has been evaluated since the oldest was created";
+  const since = good
+    ? `The newest evaluation that didn't error was at ${good.evaluated_at}`
+    : `No evaluation in the last ${EVALUATION_LOOKBACK_MS / 3_600_000} hours ended without an error`;
+  const erroring = f.newest_run && f.newest_run > (good?.evaluated_at ?? "") ? ` Alerts are still being run (newest at ${f.newest_run}) and every run since has errored.` : "";
   return {
     name,
     ok,
     ageSeconds,
     staleAfterSeconds,
     detail: ok
-      ? `${last}, ${ageSeconds} s ago (${f.enabled} enabled).`
-      : `${last}, ${Math.round(ageSeconds / 60)} minutes ago. None of the ${f.enabled} enabled alert(s) has run since, for any source.`,
+      ? `${since}; ${ageSeconds} s since it or the newest alert change (${f.enabled} enabled).`
+      : `${since}, and it has been ${Math.round(ageSeconds / 60)} minutes. None of the ${f.enabled} enabled alert(s) has evaluated cleanly since, for any source.${erroring}`,
   };
 }
 
@@ -156,7 +176,7 @@ export function publicStatus(s: DeadmanStatus) {
  * unauthenticated, so this is what bounds the D1 reads a caller can cause.
  */
 export const HEALTH_CACHE_MS = 30_000;
-let cached: { at: number; status: DeadmanStatus } | undefined;
+let cached: { at: number; status: Promise<DeadmanStatus | null> } | undefined;
 
 export function __resetDeadmanCache(): void {
   cached = undefined;
@@ -165,18 +185,26 @@ export function __resetDeadmanCache(): void {
 /** `GET /health/deadman`. A D1 failure is a 503 too: the check can't pass. */
 export async function deadmanResponse(env: DeadmanEnv, now: Date): Promise<Response> {
   const headers = { "Content-Type": "application/json", "Cache-Control": "no-store" };
-  try {
-    if (!cached || now.getTime() - cached.at >= HEALTH_CACHE_MS || now.getTime() < cached.at) {
-      cached = { at: now.getTime(), status: await deadmanStatus(env, now) };
-    }
-    return new Response(JSON.stringify(publicStatus(cached.status)), { status: cached.status.ok ? 200 : 503, headers });
-  } catch (e) {
-    console.error(JSON.stringify({ event: "deadman-status-failed", error: e instanceof Error ? e.message : String(e) }));
-    return new Response(JSON.stringify({ status: "failing", checked_at: now.toISOString(), checks: [], error: "status unavailable" }), {
+  if (!cached || now.getTime() - cached.at >= HEALTH_CACHE_MS || now.getTime() < cached.at) {
+    // Stored before it settles, and a failure is kept like a result, so
+    // neither a burst of requests nor a D1 outage means a read per request.
+    cached = {
+      at: now.getTime(),
+      status: deadmanStatus(env, now).catch((e) => {
+        console.error(JSON.stringify({ event: "deadman-status-failed", error: e instanceof Error ? e.message : String(e) }));
+        return null;
+      }),
+    };
+  }
+  const { at, status: pending } = cached;
+  const status = await pending;
+  if (!status) {
+    return new Response(JSON.stringify({ status: "failing", checked_at: new Date(at).toISOString(), checks: [], error: "status unavailable" }), {
       status: 503,
       headers,
     });
   }
+  return new Response(JSON.stringify(publicStatus(status)), { status: status.ok ? 200 : 503, headers });
 }
 
 // --- The cron tick ---
@@ -217,12 +245,42 @@ export interface DeadmanTick {
  */
 const ALARM = "deadman-alarm";
 const PING_TIMEOUT_MS = 5_000;
+/**
+ * How long a claim holds before the notice it covers is known to be sent. An
+ * invocation that dies mid-send leaves the claim behind, and this is how long
+ * that silences the alarm, instead of the whole repeat interval.
+ */
+export const CLAIM_MS = 2 * 60_000;
 
 export async function runDeadman(env: DeadmanEnv, deps: DeadmanDeps): Promise<DeadmanTick> {
   const now = deps.now();
   const doFetch = deps.fetch ?? fetch;
-  const status = await deadmanStatus(env, now);
+  const url = env.DEADMAN_PING_URL?.trim();
+  let status: DeadmanStatus;
+  try {
+    status = await deadmanStatus(env, now);
+  } catch (e) {
+    // D1 can't be read. The notice keeps its state there, so all that is left
+    // is to say so on the heartbeat (and `/health/deadman` answers 503).
+    const error = e instanceof Error ? e.message : String(e);
+    console.error(JSON.stringify({ event: "deadman-status-failed", error }));
+    status = { ok: false, checkedAt: now.toISOString(), checks: [{ name: "state", ok: false, detail: `D1 could not be read: ${error}` }] };
+    const tick: DeadmanTick = { status };
+    if (url) tick.ping = await ping(url, status, doFetch);
+    return tick;
+  }
   const tick: DeadmanTick = { status };
+  try {
+    await notify(env, deps, status, tick, now, doFetch);
+  } catch (e) {
+    // The alarm's bookkeeping failed. The heartbeat below still goes out.
+    console.error(JSON.stringify({ event: "deadman-notice-failed", error: e instanceof Error ? e.message : String(e) }));
+  }
+  if (url) tick.ping = await ping(url, status, doFetch);
+  return tick;
+}
+
+async function notify(env: DeadmanEnv, deps: DeadmanDeps, status: DeadmanStatus, tick: DeadmanTick, now: Date, doFetch: typeof fetch): Promise<void> {
   const db = env.KEYS_DB;
   const repeatMs = minutes(env.DEADMAN_REPEAT_MINUTES, DEFAULT_REPEAT_MINUTES) * 60_000;
   const hasTargets = list(env.DEADMAN_EMAILS).length + list(env.DEADMAN_DESTINATION_IDS).length > 0;
@@ -244,6 +302,9 @@ export async function runDeadman(env: DeadmanEnv, deps: DeadmanDeps): Promise<De
     if (accepted) await deps.emit([noticeCLEF(kind, status, since, now)]);
     return accepted;
   };
+  /** The next notice is due a repeat interval from now, or, unsent, next tick. */
+  const settle = (accepted: boolean) =>
+    db.prepare("UPDATE cron_leases SET expires_at = ? WHERE name = ?").bind(accepted ? now.getTime() + repeatMs : now.getTime(), ALARM).run();
 
   if (!status.ok) {
     if (!alarm) {
@@ -251,19 +312,18 @@ export async function runDeadman(env: DeadmanEnv, deps: DeadmanDeps): Promise<De
       // nothing accepted gives the claim back, and the next tick tries again.
       const claimed = await db
         .prepare("INSERT INTO cron_leases (name, holder, expires_at) VALUES (?, ?, ?) ON CONFLICT(name) DO NOTHING")
-        .bind(ALARM, now.toISOString(), now.getTime() + repeatMs)
+        .bind(ALARM, now.toISOString(), now.getTime() + CLAIM_MS)
         .run();
-      if (claimed.meta.changes > 0 && !(await send("raised", now.toISOString()))) {
-        await db.prepare("DELETE FROM cron_leases WHERE name = ?").bind(ALARM).run();
+      if (claimed.meta.changes > 0) {
+        if (await send("raised", now.toISOString())) await settle(true);
+        else await db.prepare("DELETE FROM cron_leases WHERE name = ?").bind(ALARM).run();
       }
     } else if (alarm.expires_at <= now.getTime()) {
       const claimed = await db
         .prepare("UPDATE cron_leases SET expires_at = ? WHERE name = ? AND expires_at = ?")
-        .bind(now.getTime() + repeatMs, ALARM, alarm.expires_at)
+        .bind(now.getTime() + CLAIM_MS, ALARM, alarm.expires_at)
         .run();
-      if (claimed.meta.changes > 0 && !(await send("repeat", alarm.holder))) {
-        await db.prepare("UPDATE cron_leases SET expires_at = ? WHERE name = ?").bind(alarm.expires_at, ALARM).run();
-      }
+      if (claimed.meta.changes > 0) await settle(await send("repeat", alarm.holder));
     }
   } else if (alarm) {
     // Sent before the row goes, so a recovery notice nothing accepted is
@@ -272,10 +332,6 @@ export async function runDeadman(env: DeadmanEnv, deps: DeadmanDeps): Promise<De
       await db.prepare("DELETE FROM cron_leases WHERE name = ?").bind(ALARM).run();
     }
   }
-
-  const url = env.DEADMAN_PING_URL?.trim();
-  if (url) tick.ping = await ping(url, status, doFetch);
-  return tick;
 }
 
 /**
@@ -368,7 +424,7 @@ async function deliverNotice(
   const row: Record<string, unknown> = { state: kind, since };
   for (const c of status.checks) row[c.name] = c.ok ? "ok" : "failing";
   const age = status.checks.find((c) => c.name === "alert-evaluation")?.ageSeconds;
-  if (age !== undefined) row.minutes_since_last_evaluation = Math.round(age / 60);
+  if (age !== undefined) row.minutes_since_last_good_evaluation = Math.round(age / 60);
 
   const result: DeliveryResult = { delivered: 0, attempts: [] };
   const merge = (r: DeliveryResult) => {

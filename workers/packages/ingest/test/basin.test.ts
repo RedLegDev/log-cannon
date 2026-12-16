@@ -518,19 +518,22 @@ describe("spill and copy time limits", () => {
       const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
       expect(err).toBeInstanceOf(BasinCopyError);
       expect(err.spillError).toBeUndefined();
-      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0, spillAttempts: 2 });
-      expect(keys).toHaveLength(2);
-      expect(new Set(keys).size).toBe(2);
-      expect(await spilledRows()).toHaveLength(2);
+      // At least: the real put behind the stalled one can itself outlast a 5 ms hedge.
+      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0 });
+      expect(err.outcome.spillAttempts).toBeGreaterThanOrEqual(2);
+      expect(keys.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(keys).size).toBe(keys.length);
+      expect(new Set((await spilledRows()).map((r) => r.id)).size).toBe(2);
     });
 
     it("keeps starting puts while they stall, and the first to land saves the rows", async () => {
       const { stream } = flakyStream(() => true);
       const { bucket, keys } = stallingBucket((n) => n < 3);
       const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
-      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0, spillAttempts: 4 });
-      expect(new Set(keys).size).toBe(4);
-      expect(await spilledRows()).toHaveLength(2);
+      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0 });
+      expect(err.outcome.spillAttempts).toBeGreaterThanOrEqual(4);
+      expect(new Set(keys).size).toBe(keys.length);
+      expect(new Set((await spilledRows()).map((r) => r.id)).size).toBe(2);
     });
 
     it("leaves a stalled put running, so one that lands late still saves the rows", async () => {
@@ -597,7 +600,8 @@ describe("spill and copy time limits", () => {
       const { bucket, keys } = stallingBucket(() => true);
       // 2,500 - 2,000 leaves 500 ms: under the minimum, so the first put is the only one.
       const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 2_500 }).catch((e) => e);
-      expect(err.spillError).toBe("spill timed out after 500 ms");
+      // 500 less the few ms the copy had already run.
+      expect(err.spillError).toMatch(/^spill timed out after (49\d|500) ms$/);
       expect(err.outcome).toMatchObject({ spilled: 0, lost: 2 });
       expect(err.outcome.spillAttempts).toBeUndefined();
       expect(keys).toHaveLength(1);

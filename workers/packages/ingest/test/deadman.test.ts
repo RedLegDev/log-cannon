@@ -5,8 +5,9 @@
 import { SELF, env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAlerts, type AlertsEnv } from "../src/alerts/evaluate";
-import { insertAlert, insertDestination } from "../src/alerts/store";
+import { insertAlert, insertDestination, recordEvaluation } from "../src/alerts/store";
 import {
+  CLAIM_MS,
   HEALTH_CACHE_MS,
   __resetDeadmanCache,
   deadmanResponse,
@@ -50,8 +51,19 @@ const addAlert = (over: Record<string, unknown> = {}, created = at(-24 * 60)) =>
     created,
   );
 
-const ranAt = (id: string, when: Date) =>
-  env.KEYS_DB.prepare("UPDATE alerts SET last_run_at = ?, last_status = 'ok' WHERE id = ?").bind(when.toISOString(), id).run();
+/** Record an evaluation as the evaluator does: the log row and the alert's latest-run columns. */
+const ranAt = (id: string, when: Date, status: "ok" | "error" = "ok") =>
+  recordEvaluation(env.KEYS_DB, {
+    alertId: id,
+    evaluatedAt: when,
+    mode: "live",
+    status,
+    wouldSend: false,
+    sent: false,
+    value: status === "ok" ? { cnt: 0 } : null,
+    error: status === "ok" ? null : "Query error: Query exceeded 30 seconds",
+    durationMs: 5,
+  });
 
 const alarmRow = () =>
   env.KEYS_DB.prepare("SELECT holder, expires_at FROM cron_leases WHERE name = 'deadman-alarm'").first<{ holder: string; expires_at: number }>();
@@ -87,15 +99,39 @@ describe("deadmanStatus", () => {
     const stale = await deadmanStatus(baseEnv(), at(1));
     expect(stale.ok).toBe(false);
     expect(check(stale, "alert-evaluation")).toMatchObject({ ok: false, ageSeconds: 660 });
-    expect(check(stale, "alert-evaluation").detail).toContain("None of the 2 enabled alert(s) has run since");
+    expect(check(stale, "alert-evaluation").detail).toContain("None of the 2 enabled alert(s) has evaluated cleanly since");
   });
 
-  it("ignores a disabled alert's run time", async () => {
-    const off = await addAlert({ enabled: false });
-    const on = await addAlert({ name: "On" });
-    await ranAt(off, NOW);
-    await ranAt(on, at(-30));
-    expect((await deadmanStatus(baseEnv(), NOW)).ok).toBe(false);
+  it("doesn't count an evaluation that errored: alerts that run and can't query are dark too", async () => {
+    const one = await addAlert();
+    const two = await addAlert({ name: "Two" });
+    await ranAt(one, at(-12));
+    await ranAt(two, at(-12));
+    // Basin SQL starts failing: every alert still runs each minute, and errors.
+    for (let m = -11; m <= 0; m++) {
+      await ranAt(one, at(m), "error");
+      await ranAt(two, at(m), "error");
+    }
+    const s = await deadmanStatus(baseEnv(), NOW);
+    expect(check(s, "alert-evaluation")).toMatchObject({ ok: false, ageSeconds: 720 });
+    expect(check(s, "alert-evaluation").detail).toContain(`Alerts are still being run (newest at ${NOW.toISOString()}) and every run since has errored.`);
+    // One alert evaluating cleanly is enough: the evaluator is working.
+    await ranAt(two, at(1));
+    expect((await deadmanStatus(baseEnv(), at(1))).ok).toBe(true);
+  });
+
+  it("reads as a day dark when nothing in the lookback evaluated cleanly", async () => {
+    const id = await addAlert({}, at(-72 * 60));
+    await ranAt(id, at(-30 * 60));
+    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: false, ageSeconds: 86_400 });
+  });
+
+  it("gives an alert that was just switched on or edited the limit before its first run is missed", async () => {
+    const id = await addAlert({ enabled: false });
+    await ranAt(id, at(-600));
+    await env.KEYS_DB.prepare("UPDATE alerts SET enabled = 1, updated_at = ? WHERE id = ?").bind(at(-1).toISOString(), id).run();
+    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: true, ageSeconds: 60 });
+    expect((await deadmanStatus(baseEnv(), at(10))).ok).toBe(false);
   });
 
   it("ages an alert that has never run from when it was created", async () => {
@@ -222,10 +258,10 @@ describe("runDeadman", () => {
     expect(calls.map((c) => c.url)).toEqual(["https://mail.example.com/api/send", "https://mail.example.com/api/send"]);
     const mail = JSON.parse(calls[0].body);
     expect(mail).toMatchObject({ to: "oncall@example.com", fromAddress: "alerts@example.com", subject: "Log Cannon dead-man: alerting has stopped" });
-    expect(mail.bodyText).toContain("11 minutes ago. None of the 1 enabled alert(s) has run since, for any source.");
+    expect(mail.bodyText).toContain("it has been 11 minutes. None of the 1 enabled alert(s) has evaluated cleanly since, for any source.");
     expect(mail.bodyText).toContain("Basin's newest row was received at 2026-12-16T14:46:00.000Z");
     expect(mail.bodyText).toContain("This notice does not depend on Basin.");
-    expect(mail.bodyText).toContain("minutes_since_last_evaluation: 11");
+    expect(mail.bodyText).toContain("minutes_since_last_good_evaluation: 11");
     expect(await alarmRow()).toEqual({ holder: NOW.toISOString(), expires_at: at(60).getTime() });
 
     // Still dark: nothing more until the repeat interval is up.
@@ -296,7 +332,7 @@ describe("runDeadman", () => {
     expect(payload).toMatchObject({
       alert_id: "deadman",
       alert_name: "Log Cannon dead-man: alerting has stopped",
-      query_result: { state: "raised", "alert-evaluation": "failing", "ingest-write": "ok", minutes_since_last_evaluation: 20 },
+      query_result: { state: "raised", "alert-evaluation": "failing", "ingest-write": "ok", minutes_since_last_good_evaluation: 20 },
     });
     expect(payload.description).toContain("alerts-tick-failed");
   });
@@ -307,6 +343,25 @@ describe("runDeadman", () => {
     const t = await run(baseEnv({ DEADMAN_DESTINATION_IDS: "missing" }), NOW);
     expect(t).toMatchObject({ notice: "raised", delivered: 0 });
     expect(await alarmRow()).toBeNull();
+  });
+
+  it("a claim left by a tick that died mid-send silences the alarm for CLAIM_MS, not the repeat interval", async () => {
+    await lastRan(20);
+    const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
+    // What a tick leaves when it claims and never gets to settle.
+    await env.KEYS_DB.prepare("INSERT INTO cron_leases (name, holder, expires_at) VALUES ('deadman-alarm', ?, ?)").bind(NOW.toISOString(), NOW.getTime() + CLAIM_MS).run();
+    expect((await run(e, at(1))).notice).toBeUndefined();
+    expect(await run(e, at(2))).toMatchObject({ notice: "repeat", delivered: 1 });
+    expect((await alarmRow())?.expires_at).toBe(at(62).getTime());
+  });
+
+  it("with D1 down, says so on the heartbeat and doesn't throw", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken = { prepare: () => { throw new Error("D1_ERROR: unavailable"); } } as unknown as D1Database;
+    const t = await run(baseEnv({ KEYS_DB: broken, DEADMAN_PING_URL: "https://beat.example.com/abc123", DEADMAN_EMAILS: "oncall@example.com" }), NOW);
+    expect(t.status).toMatchObject({ ok: false, checks: [{ name: "state", ok: false }] });
+    expect(calls.map((c) => c.url)).toEqual(["https://beat.example.com/abc123/fail"]);
+    expect(error.mock.calls.some((c) => String(c[0]).includes("deadman-status-failed"))).toBe(true);
   });
 
   it("with no one to tell, still records the change once", async () => {
@@ -384,18 +439,22 @@ describe("GET /health/deadman", () => {
     const prepare = vi.spyOn(env.KEYS_DB, "prepare");
     await deadmanResponse(baseEnv(), NOW);
     await deadmanResponse(baseEnv(), new Date(NOW.getTime() + HEALTH_CACHE_MS - 1));
-    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledTimes(2); // the alerts and the evaluations
     const next = await deadmanResponse(baseEnv(), new Date(NOW.getTime() + HEALTH_CACHE_MS));
-    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(prepare).toHaveBeenCalledTimes(4);
     expect(((await next.json()) as { checked_at: string }).checked_at).toBe(new Date(NOW.getTime() + HEALTH_CACHE_MS).toISOString());
   });
 
   it("answers 503 when D1 can't be read", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const broken = { prepare: () => { throw new Error("D1_ERROR: unavailable"); } } as unknown as D1Database;
-    const res = await deadmanResponse(baseEnv({ KEYS_DB: broken }), NOW);
+    const prepare = vi.spyOn(broken, "prepare");
+    const [res, again] = await Promise.all([deadmanResponse(baseEnv({ KEYS_DB: broken }), NOW), deadmanResponse(baseEnv({ KEYS_DB: broken }), NOW)]);
     expect(res.status).toBe(503);
     expect(await res.json()).toMatchObject({ status: "failing", error: "status unavailable" });
+    // The failure is kept like a result: an outage isn't a D1 read per request.
+    expect(again.status).toBe(503);
+    expect(prepare).toHaveBeenCalledTimes(1);
   });
 
   it("is routed, unauthenticated and GET-only", async () => {
