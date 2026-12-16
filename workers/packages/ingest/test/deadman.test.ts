@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAlerts, type AlertsEnv } from "../src/alerts/evaluate";
 import { insertAlert, insertDestination, recordEvaluation } from "../src/alerts/store";
 import {
-  CLAIM_MS,
   HEALTH_CACHE_MS,
+  NOTICE_LEASE_MS,
   __resetDeadmanCache,
   deadmanResponse,
   deadmanStatus,
@@ -126,12 +126,33 @@ describe("deadmanStatus", () => {
     expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: false, ageSeconds: 86_400 });
   });
 
-  it("gives an alert that was just switched on or edited the limit before its first run is missed", async () => {
+  it("gives an alert that was just switched on the limit before its first run is missed", async () => {
     const id = await addAlert({ enabled: false });
     await ranAt(id, at(-600));
     await env.KEYS_DB.prepare("UPDATE alerts SET enabled = 1, updated_at = ? WHERE id = ?").bind(at(-1).toISOString(), id).run();
-    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: true, ageSeconds: 60 });
-    expect((await deadmanStatus(baseEnv(), at(10))).ok).toBe(false);
+    const s = check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation");
+    expect(s).toMatchObject({ ok: true, settling: true });
+    expect(s.ageSeconds).toBeUndefined();
+    expect((await deadmanStatus(baseEnv(), at(9))).ok).toBe(true);
+    expect(check(await deadmanStatus(baseEnv(), at(10)), "alert-evaluation")).toMatchObject({ ok: false, ageSeconds: 610 * 60 });
+  });
+
+  it("editing one alert while alerting is dark changes nothing: the others were still due", async () => {
+    const edited = await addAlert();
+    const other = await addAlert({ name: "Other" });
+    await ranAt(edited, at(-20));
+    await ranAt(other, at(-20));
+    expect((await deadmanStatus(baseEnv(), NOW)).ok).toBe(false);
+    await env.KEYS_DB.prepare("UPDATE alerts SET updated_at = ? WHERE id = ?").bind(NOW.toISOString(), edited).run();
+    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: false, ageSeconds: 1200 });
+  });
+
+  it("a short-interval alert added beside hourly ones doesn't shorten the limit until it has had its own", async () => {
+    const hourly = await addAlert({ interval_seconds: 3600 });
+    await ranAt(hourly, at(-50));
+    await addAlert({ name: "Fast" }, at(-1));
+    expect(check(await deadmanStatus(baseEnv(), NOW), "alert-evaluation")).toMatchObject({ ok: true, staleAfterSeconds: 7200 });
+    expect(check(await deadmanStatus(baseEnv(), at(10)), "alert-evaluation")).toMatchObject({ ok: false, staleAfterSeconds: 600 });
   });
 
   it("ages an alert that has never run from when it was created", async () => {
@@ -262,7 +283,8 @@ describe("runDeadman", () => {
     expect(mail.bodyText).toContain("Basin's newest row was received at 2026-12-16T14:46:00.000Z");
     expect(mail.bodyText).toContain("This notice does not depend on Basin.");
     expect(mail.bodyText).toContain("minutes_since_last_good_evaluation: 11");
-    expect(await alarmRow()).toEqual({ holder: NOW.toISOString(), expires_at: at(60).getTime() });
+    // The alarm dates from the last good evaluation, not from when the check first failed.
+    expect(await alarmRow()).toEqual({ holder: at(-11).toISOString(), expires_at: at(60).getTime() });
 
     // Still dark: nothing more until the repeat interval is up.
     for (const m of [1, 30, 59]) expect((await run(e, at(m))).notice).toBeUndefined();
@@ -270,7 +292,7 @@ describe("runDeadman", () => {
     const repeat = await run(e, at(60));
     expect(repeat).toMatchObject({ notice: "repeat", delivered: 2 });
     expect(JSON.parse(calls[2].body).subject).toBe("Log Cannon dead-man: alerting is still stopped");
-    expect(JSON.parse(calls[2].body).bodyText).toContain(`First seen ${NOW.toISOString()}`);
+    expect(JSON.parse(calls[2].body).bodyText).toContain(`Failing since ${at(-11).toISOString()}`);
     expect((await alarmRow())?.expires_at).toBe(at(120).getTime());
 
     // An evaluation lands.
@@ -279,7 +301,7 @@ describe("runDeadman", () => {
     expect(recovered).toMatchObject({ notice: "recovered", delivered: 2 });
     const done = JSON.parse(calls[4].body);
     expect(done.subject).toBe("Log Cannon dead-man: alerting is running again");
-    expect(done.bodyText).toContain(`Alerting was stopped from ${NOW.toISOString()} to ${at(76).toISOString()}`);
+    expect(done.bodyText).toContain(`Alerting was stopped from ${at(-11).toISOString()} to ${at(76).toISOString()}`);
     expect(await alarmRow()).toBeNull();
     expect((await run(e, at(77))).notice).toBeUndefined();
     expect(calls).toHaveLength(6);
@@ -300,19 +322,22 @@ describe("runDeadman", () => {
     respond = () => new Response("mail down", { status: 503 });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(await run(e, NOW)).toMatchObject({ notice: "raised", delivered: 0 });
-    expect(await alarmRow()).toBeNull();
+    // Kept, undelivered, with when the failure began.
+    expect(await alarmRow()).toEqual({ holder: at(-20).toISOString(), expires_at: 0 });
     expect(error.mock.calls.some((c) => String(c[0]).includes("deadman-notice-failed"))).toBe(true);
     // Nothing is written to Basin for a notice that will be sent again.
     expect(emitted).toEqual([]);
 
     respond = () => new Response("ok");
     expect(await run(e, at(1))).toMatchObject({ notice: "raised", delivered: 1 });
-    expect((await alarmRow())?.holder).toBe(at(1).toISOString());
+    // Still the first notice, and the start hasn't moved with the failed delivery.
+    expect(JSON.parse(calls[1].body).subject).toBe("Log Cannon dead-man: alerting has stopped");
+    expect(await alarmRow()).toEqual({ holder: at(-20).toISOString(), expires_at: at(61).getTime() });
 
     // The same for a repeat, and for the recovery notice.
     respond = () => new Response("mail down", { status: 503 });
     expect(await run(e, at(61))).toMatchObject({ notice: "repeat", delivered: 0 });
-    expect((await alarmRow())?.expires_at).toBe(at(61).getTime());
+    expect((await alarmRow())?.expires_at).toBe(at(61).getTime()); // unchanged: due again next tick
     await ranAt((await env.KEYS_DB.prepare("SELECT id FROM alerts").first<{ id: string }>())!.id, at(62));
     expect(await run(e, at(62))).toMatchObject({ notice: "recovered", delivered: 0 });
     expect(await alarmRow()).not.toBeNull();
@@ -342,17 +367,81 @@ describe("runDeadman", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const t = await run(baseEnv({ DEADMAN_DESTINATION_IDS: "missing" }), NOW);
     expect(t).toMatchObject({ notice: "raised", delivered: 0 });
+    expect((await alarmRow())?.expires_at).toBe(0);
+  });
+
+  it("a lease left by a tick that died mid-send silences the alarm for NOTICE_LEASE_MS, and the notice is still the first", async () => {
+    await lastRan(20);
+    const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
+    // What a tick leaves when it dies while sending: its lease and the undelivered alarm.
+    await env.KEYS_DB.prepare("INSERT INTO cron_leases (name, holder, expires_at) VALUES ('deadman-notice', 'dead', ?), ('deadman-alarm', ?, 0)")
+      .bind(NOW.getTime() + NOTICE_LEASE_MS, at(-20).toISOString())
+      .run();
+    expect((await run(e, at(1))).notice).toBeUndefined();
+    expect(await run(e, at(2))).toMatchObject({ notice: "raised", delivered: 1 });
+    expect((await alarmRow())?.expires_at).toBe(at(62).getTime());
+    expect(await env.KEYS_DB.prepare("SELECT name FROM cron_leases WHERE name = 'deadman-notice'").first()).toBeNull();
+  });
+
+  it("a tick that finds another still sending leaves the alarm alone, so 'running again' can't overtake 'stopped'", async () => {
+    const id = await addAlert();
+    await ranAt(id, at(-20));
+    const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
+    let release!: () => void;
+    const slow = new Promise<void>((r) => (release = r));
+    let sending!: () => void;
+    const started = new Promise<void>((r) => (sending = r));
+    const first = runDeadman(e, {
+      now: () => NOW,
+      emit: async () => {},
+      fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ url: "slow", method: "POST", body: String(init?.body ?? "") });
+        sending();
+        await slow;
+        return new Response("ok");
+      }) as typeof fetch,
+    });
+    await started;
+    // An evaluation lands while the first tick's mail is still in flight.
+    await ranAt(id, at(1));
+    const second = await run(e, at(1));
+    expect(second.status.ok).toBe(true);
+    expect(second.notice).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    release();
+    expect(await first).toMatchObject({ notice: "raised", delivered: 1 });
+    // The next tick says it recovered, once.
+    expect(await run(e, at(2))).toMatchObject({ notice: "recovered", delivered: 1 });
+    expect((await run(e, at(3))).notice).toBeUndefined();
+    expect(JSON.parse(calls[1].body).subject).toBe("Log Cannon dead-man: alerting is running again");
     expect(await alarmRow()).toBeNull();
   });
 
-  it("a claim left by a tick that died mid-send silences the alarm for CLAIM_MS, not the repeat interval", async () => {
-    await lastRan(20);
+  it("an alert edited while the alarm is up doesn't send 'running again'", async () => {
+    const id = await addAlert();
+    await ranAt(id, at(-20));
     const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
-    // What a tick leaves when it claims and never gets to settle.
-    await env.KEYS_DB.prepare("INSERT INTO cron_leases (name, holder, expires_at) VALUES ('deadman-alarm', ?, ?)").bind(NOW.toISOString(), NOW.getTime() + CLAIM_MS).run();
-    expect((await run(e, at(1))).notice).toBeUndefined();
-    expect(await run(e, at(2))).toMatchObject({ notice: "repeat", delivered: 1 });
-    expect((await alarmRow())?.expires_at).toBe(at(62).getTime());
+    expect((await run(e, NOW)).notice).toBe("raised");
+    // The only enabled alert is edited: the check has nothing established to
+    // judge by, which is not a recovery.
+    await env.KEYS_DB.prepare("UPDATE alerts SET updated_at = ? WHERE id = ?").bind(at(1).toISOString(), id).run();
+    const t = await run(e, at(2));
+    expect(t.status.ok).toBe(true);
+    expect(t.notice).toBeUndefined();
+    expect(await alarmRow()).not.toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("says the queries are erroring when the tick ran and every evaluation failed", async () => {
+    const id = await addAlert();
+    await ranAt(id, at(-20));
+    await ranAt(id, NOW, "error");
+    const e = baseEnv({ DEADMAN_EMAILS: "oncall@example.com" });
+    await run(e, NOW, { evaluated: [{ status: "error" }] });
+    const body = JSON.parse(calls[0].body).bodyText as string;
+    expect(body).toContain("every run since has errored");
+    expect(body).toContain("all 1 alert(s) it evaluated failed");
+    expect(body).not.toContain("may be clearing");
   });
 
   it("with D1 down, says so on the heartbeat and doesn't throw", async () => {
@@ -395,6 +484,10 @@ describe("runDeadman", () => {
     expect(JSON.parse(calls[1].body)).toMatchObject({ status: "failing", checks: [{ name: "alert-evaluation", ok: false, age_seconds: 1860 }, { name: "ingest-write", ok: true }] });
     // The sentences stay inside: the heartbeat body is the public status.
     expect(calls[1].body).not.toContain("detail");
+
+    // A query string stays a query string: /fail goes on the path.
+    await run(baseEnv({ DEADMAN_PING_URL: "https://beat.example.com/abc123?rid=1" }), at(30));
+    expect(calls[2].url).toBe("https://beat.example.com/abc123/fail?rid=1");
   });
 
   it("a heartbeat that fails is logged and never stops the tick", async () => {

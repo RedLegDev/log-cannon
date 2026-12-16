@@ -10,6 +10,8 @@ import {
   SPILL_ERROR_BACKOFF_MS,
   SPILL_HEDGE_MS,
   SPILL_MAX_ATTEMPTS,
+  SPILL_MAX_IN_FLIGHT,
+  SpillWriter,
   SPILL_RETRY_MIN_MS,
   TELEMETRY_SPILL_TIMEOUT_MS,
   isBasinLoss,
@@ -52,6 +54,7 @@ afterEach(() => {
   copyTiming.spillHedgeMs = SPILL_HEDGE_MS;
   copyTiming.spillErrorBackoffMs = SPILL_ERROR_BACKOFF_MS;
   copyTiming.spillMaxAttempts = SPILL_MAX_ATTEMPTS;
+  copyTiming.spillMaxInFlight = SPILL_MAX_IN_FLIGHT;
   copyTiming.telemetrySpillTimeoutMs = TELEMETRY_SPILL_TIMEOUT_MS;
   vi.restoreAllMocks();
 });
@@ -528,10 +531,10 @@ describe("spill and copy time limits", () => {
 
     it("keeps starting puts while they stall, and the first to land saves the rows", async () => {
       const { stream } = flakyStream(() => true);
-      const { bucket, keys } = stallingBucket((n) => n < 3);
+      const { bucket, keys } = stallingBucket((n) => n < 2);
       const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
       expect(err.outcome).toMatchObject({ spilled: 2, lost: 0 });
-      expect(err.outcome.spillAttempts).toBeGreaterThanOrEqual(4);
+      expect(err.outcome.spillAttempts).toBe(3);
       expect(new Set(keys).size).toBe(keys.length);
       expect(new Set((await spilledRows()).map((r) => r.id)).size).toBe(2);
     });
@@ -557,13 +560,59 @@ describe("spill and copy time limits", () => {
 
     it("starts at most spillMaxAttempts puts, and reports the rows as lost when all stall", async () => {
       copyTiming.spillHedgeMs = 2;
-      copyTiming.spillMaxAttempts = 3;
+      copyTiming.spillMaxAttempts = 2;
       const { stream } = flakyStream(() => true);
       const { bucket, keys } = stallingBucket(() => true);
       const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 60 }).catch((e) => e);
       expect(err.spillError).toMatch(/^spill timed out after \d+ ms$/);
-      expect(err.outcome).toMatchObject({ spilled: 0, lost: 2, spillAttempts: 3 });
-      expect(keys).toHaveLength(3);
+      expect(err.outcome).toMatchObject({ spilled: 0, lost: 2, spillAttempts: 2 });
+      expect(keys).toHaveLength(2);
+    });
+
+    // A stalled put holds one of the invocation's six connections and can't be
+    // cancelled, so the puts left open are capped well under that.
+    it("leaves at most spillMaxInFlight puts open, however long they stall", async () => {
+      copyTiming.spillHedgeMs = 2;
+      const { stream } = flakyStream(() => true);
+      const { bucket, keys } = stallingBucket(() => true);
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 80 }).catch((e) => e);
+      expect(err.outcome).toMatchObject({ spilled: 0, lost: 2, spillAttempts: SPILL_MAX_IN_FLIGHT });
+      expect(keys).toHaveLength(SPILL_MAX_IN_FLIGHT);
+    });
+
+    it("a refused put frees its place, and the put that takes it saves the rows", async () => {
+      copyTiming.spillHedgeMs = 2;
+      copyTiming.spillMaxInFlight = 2;
+      const { stream } = flakyStream(() => true);
+      let puts = 0;
+      // The first stalls for good; the second is refused only after the hedge
+      // timer has found the cap full and stopped.
+      const bucket = {
+        put: async (k: string, v: Blob, o?: R2PutOptions) => {
+          const n = puts++;
+          if (n === 0) return never();
+          if (n === 1) {
+            await new Promise((r) => setTimeout(r, 20));
+            throw new Error("put: (10043)");
+          }
+          return env.BASIN_SPILL.put(k, v, o);
+        },
+      };
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
+      expect(err.spillError).toBeUndefined();
+      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0, spillAttempts: 3 });
+    });
+
+    it("a gzip that fails is reported at once, not retried as if R2 had refused", async () => {
+      const { stream } = flakyStream(() => true);
+      const finish = vi.spyOn(SpillWriter.prototype, "finish").mockRejectedValue(new Error("gzip failed"));
+      const { bucket, keys } = stallingBucket(() => false);
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
+      finish.mockRestore();
+      expect(err.spillError).toBe("gzip failed");
+      expect(err.outcome).toMatchObject({ spilled: 0, lost: 2 });
+      expect(err.outcome.spillAttempts).toBeUndefined();
+      expect(keys).toEqual([]);
     });
 
     it("retries a refused put after a backoff, without waiting out the hedge", async () => {

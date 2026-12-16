@@ -70,10 +70,15 @@ beforeEach(async () => {
 });
 
 describe("runBasinSpillReplay", () => {
-  it("cuts a send that stalls, ends the tick and keeps the object", async () => {
-    const real = copyTiming.timeoutMs;
-    copyTiming.timeoutMs = 10;
-    try {
+  describe("a slow or stalled send", () => {
+    const real = { replay: copyTiming.replaySendTimeoutMs, copy: copyTiming.timeoutMs };
+    afterEach(() => {
+      copyTiming.replaySendTimeoutMs = real.replay;
+      copyTiming.timeoutMs = real.copy;
+    });
+
+    it("cuts a send that stalls, ends the tick and keeps the object", async () => {
+      copyTiming.replaySendTimeoutMs = 10;
       const key = await putSpill("2026-10-23T15:30:00.000Z", [row("a"), row("b")]);
       const h = setup({ send: () => new Promise<void>(() => {}) });
       const tick = await h.run();
@@ -81,9 +86,25 @@ describe("runBasinSpillReplay", () => {
       expect(await keys()).toEqual([key]);
       // The lease is released, so the next tick isn't locked out by the stall.
       expect(await acquireLease(env.KEYS_DB, "basin-spill-replay", "next", NOW.getTime(), 1_000)).toBe(true);
-    } finally {
-      copyTiming.timeoutMs = real;
-    }
+    });
+
+    it("waits out a send slower than a request copy's limit, so a slow stream still drains", async () => {
+      // Cut at the copy's limit, the object would stay and its rows be sent
+      // again every tick while the cut sends kept landing.
+      copyTiming.timeoutMs = 5;
+      await putSpill("2026-10-23T15:30:00.000Z", [row("a"), row("b")]);
+      const sent: LogRow[][] = [];
+      const h = setup({
+        send: async (rows) => {
+          await new Promise((r) => setTimeout(r, 40));
+          sent.push(rows);
+        },
+      });
+      expect(await h.run()).toMatchObject({ replayed: 2, objects: 1, backlog: 0 });
+      expect(await h.run()).toMatchObject({ replayed: 0, objects: 0, backlog: 0 });
+      expect(sent).toHaveLength(1);
+      expect(await keys()).toEqual([]);
+    });
   });
 
   it("sends an object's rows, then deletes it, and reports", async () => {

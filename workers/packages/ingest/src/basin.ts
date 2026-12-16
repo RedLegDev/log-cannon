@@ -222,6 +222,16 @@ export const SPILL_ERROR_BACKOFF_MS = 250;
 export const SPILL_MAX_ATTEMPTS = 6;
 
 /**
+ * Most spill puts left unsettled at once. A stalled put can't be cancelled
+ * and holds one of the invocation's six connections for as long as it waits
+ * (R2 calls count toward that limit, and a seventh connection queues behind
+ * the six). Three leaves room for the timed-out sends still open behind them
+ * and for the loss report's own put, which would otherwise queue until
+ * `waitUntil` ended and take the report with it.
+ */
+export const SPILL_MAX_IN_FLIGHT = 3;
+
+/**
  * Longest a whole request copy may run before `copyToBasin` reports it lost:
  * the copy deadline and the first spill attempt (27 s) plus the parse. The
  * copy starts at once, so 28 s leaves ~2 s of `waitUntil`'s ~30 s for the
@@ -239,6 +249,16 @@ export const COPY_WATCHDOG_MS = 28_000;
  */
 export const TELEMETRY_SPILL_TIMEOUT_MS = 3_000;
 
+/**
+ * Longest the spill replay waits on one send. Four times a request copy's
+ * limit, because the replay has the time and cutting a send that would have
+ * landed costs more here: the object stays, the tick ends, and the next tick
+ * sends the same rows again. With sends taking 6 to 8 s, a 5 s limit would
+ * store a duplicate every minute and never drain the backlog. A send that is
+ * truly stalled still ends the tick inside `TICK_DEADLINE_MS`.
+ */
+export const REPLAY_SEND_TIMEOUT_MS = 20_000;
+
 /** Retry delays, sleep and the time limits. Mutable so tests can run the
  * retries and time-outs without waiting seconds of real time; nothing else
  * should touch it. */
@@ -246,6 +266,7 @@ export const copyTiming = {
   delaysMs: SEND_RETRY_DELAYS_MS,
   sleep: (ms: number): Promise<void> => scheduler.wait(ms),
   timeoutMs: SEND_TIMEOUT_MS,
+  replaySendTimeoutMs: REPLAY_SEND_TIMEOUT_MS,
   spillTimeoutMs: SPILL_TIMEOUT_MS,
   watchdogMs: COPY_WATCHDOG_MS,
   spillReserveMs: SPILL_RESERVE_MS,
@@ -253,6 +274,7 @@ export const copyTiming = {
   spillRetryMinMs: SPILL_RETRY_MIN_MS,
   spillErrorBackoffMs: SPILL_ERROR_BACKOFF_MS,
   spillMaxAttempts: SPILL_MAX_ATTEMPTS,
+  spillMaxInFlight: SPILL_MAX_IN_FLIGHT,
   telemetrySpillTimeoutMs: TELEMETRY_SPILL_TIMEOUT_MS,
 };
 
@@ -272,20 +294,20 @@ export async function within<T>(work: Promise<T>, ms: number, what: string): Pro
 }
 
 /**
- * Run `put` until one call succeeds or `totalMs` is up, and resolve with how
- * many were started. Another call starts whenever the ones in flight have
- * gone `copyTiming.spillHedgeMs` without settling (they keep running), or,
- * after a doubling backoff, when every call so far was refused. At most
- * `copyTiming.spillMaxAttempts` calls, none with under
+ * Run `put` until one call succeeds or `totalMs` (counted from `started`) is
+ * up, and resolve with how many were started. Another call starts whenever
+ * the ones in flight have gone `copyTiming.spillHedgeMs` without settling
+ * (they keep running), or, after a doubling backoff, when one was refused and
+ * no other start is pending. At most `copyTiming.spillMaxAttempts` calls and
+ * `copyTiming.spillMaxInFlight` unsettled at once, none started with under
  * `copyTiming.spillRetryMinMs` left.
  *
  * Rejects with the last refusal once nothing is in flight and no further call
  * can start, or with "spill timed out after `totalMs` ms" while any is still
  * stalled at the limit. `attempts` on the error says how many were started.
  */
-export function hedgedPut(put: () => Promise<void>, totalMs: number): Promise<number> {
+export function hedgedPut(put: () => Promise<void>, totalMs: number, started = Date.now()): Promise<number> {
   return new Promise<number>((resolve, reject) => {
-    const started = Date.now();
     let attempts = 0;
     let inFlight = 0;
     let refusals = 0;
@@ -312,10 +334,11 @@ export function hedgedPut(put: () => Promise<void>, totalMs: number): Promise<nu
       });
     const limit = setTimeout(
       () => fail(inFlight > 0 || lastError === undefined ? new Error(`spill timed out after ${totalMs} ms`) : lastError),
-      totalMs,
+      Math.max(0, totalMs - (Date.now() - started)),
     );
     const canStart = () =>
       attempts < copyTiming.spillMaxAttempts &&
+      inFlight < copyTiming.spillMaxInFlight &&
       (attempts === 0 || totalMs - (Date.now() - started) >= copyTiming.spillRetryMinMs);
     const schedule = (ms: number) => {
       if (next !== undefined) clearTimeout(next);
@@ -338,10 +361,16 @@ export function hedgedPut(put: () => Promise<void>, totalMs: number): Promise<nu
         (e: unknown) => {
           inFlight--;
           lastError = e;
-          if (settled || inFlight > 0) return;
-          // Every put so far was refused: don't wait out the hedge timer.
-          if (!canStart()) fail(e);
-          else schedule(copyTiming.spillErrorBackoffMs * 2 ** refusals++);
+          if (settled) return;
+          if (!canStart()) {
+            // With puts still out, the limit decides.
+            if (inFlight === 0) fail(e);
+            return;
+          }
+          // Nothing else is about to start (every put out was refused, or
+          // the rest are stalled at the in-flight cap this refusal just
+          // freed a place under): don't wait out the hedge timer.
+          if (inFlight === 0 || next === undefined) schedule(copyTiming.spillErrorBackoffMs * 2 ** refusals++);
         },
       );
       schedule(copyTiming.spillHedgeMs);
@@ -530,21 +559,23 @@ export async function writeCopy(
       try {
         const bucket = opts.spill;
         const writer = spill;
-        // Finished once: the blob is an in-memory buffer, so every put below
-        // can send it.
-        const finished = writer.finish();
+        const floor = opts.spillTimeoutMs ?? copyTiming.spillTimeoutMs;
+        const left =
+          opts.watchdogMs === undefined ? 0 : opts.watchdogMs - (Date.now() - started) - copyTiming.spillReserveMs;
+        const total = Math.max(floor, left);
+        const spillStarted = Date.now();
+        // Finished once, outside the puts: the blob is an in-memory buffer
+        // every put can send, and a gzip that fails is not an R2 refusal to
+        // retry.
+        const blob = await within(writer.finish(), total, "spill");
         const put = async () => {
-          const blob = await finished;
           await bucket.put(spillKey(copy.receivedAt), blob, {
             httpMetadata: { contentType: "application/x-ndjson" },
             customMetadata: { rows: String(writer.rows) },
           });
         };
-        const floor = opts.spillTimeoutMs ?? copyTiming.spillTimeoutMs;
-        const left =
-          opts.watchdogMs === undefined ? 0 : opts.watchdogMs - (Date.now() - started) - copyTiming.spillReserveMs;
         try {
-          const attempts = await hedgedPut(put, Math.max(floor, left));
+          const attempts = await hedgedPut(put, total, spillStarted);
           if (attempts > 1) out.spillAttempts = attempts;
         } catch (e) {
           const attempts = (e as { attempts?: number }).attempts ?? 1;
