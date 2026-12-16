@@ -212,11 +212,16 @@ export const SPILL_RETRY_MIN_MS = 1_000;
 
 /**
  * Wait before the next put when every put so far was refused outright (R2
- * answering with an error, not stalling), doubling each time. Without it
+ * answering with an error, not stalling), doubling each time up to
+ * `SPILL_ERROR_BACKOFF_MAX_MS`. Without it
  * the attempts would all be spent in the first few milliseconds of an R2
  * error burst.
  */
 export const SPILL_ERROR_BACKOFF_MS = 250;
+
+/** The most that backoff grows to, so an R2 error burst that ends inside the
+ * spill's limit is still met by a put, not by a wait that outlasts it. */
+export const SPILL_ERROR_BACKOFF_MAX_MS = 1_000;
 
 /** Most puts one spill starts. Bounds the R2 writes a stall can cost. */
 export const SPILL_MAX_ATTEMPTS = 6;
@@ -370,7 +375,7 @@ export function hedgedPut(put: () => Promise<void>, totalMs: number, started = D
           // Nothing else is about to start (every put out was refused, or
           // the rest are stalled at the in-flight cap this refusal just
           // freed a place under): don't wait out the hedge timer.
-          if (inFlight === 0 || next === undefined) schedule(copyTiming.spillErrorBackoffMs * 2 ** refusals++);
+          if (inFlight === 0 || next === undefined) schedule(Math.min(SPILL_ERROR_BACKOFF_MAX_MS, copyTiming.spillErrorBackoffMs * 2 ** refusals++));
         },
       );
       schedule(copyTiming.spillHedgeMs);
