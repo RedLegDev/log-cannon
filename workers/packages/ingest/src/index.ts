@@ -615,7 +615,7 @@ export interface IngestRequest {
 }
 
 /** `key_id` on rows the Worker writes about itself; no API key sent them. */
-export const TELEMETRY_KEY_ID = "log-cannon-ingest";
+const TELEMETRY_KEY_ID = "log-cannon-ingest";
 
 /**
  * Write the Worker's own CLEF events (slow requests, losses, alert evaluator
@@ -1118,7 +1118,7 @@ export async function scheduled(env: Env): Promise<void> {
  * running without it. The evaluation's outcome only words the notice; the
  * check itself reads D1, so an evaluation that hangs can't hold it back.
  */
-export const DEADMAN_HINT_WAIT_MS = 20_000;
+const DEADMAN_HINT_WAIT_MS = 20_000; // not exported: the runtime rejects a numeric export on the entry module
 
 async function deadmanTick(env: Env, alerts: Promise<TickSummary | null>): Promise<void> {
   const source = env.ALERTS_SOURCE?.trim() || "log-cannon-alerts";
