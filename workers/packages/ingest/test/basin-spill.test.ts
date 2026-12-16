@@ -70,6 +70,22 @@ beforeEach(async () => {
 });
 
 describe("runBasinSpillReplay", () => {
+  it("cuts a send that stalls, ends the tick and keeps the object", async () => {
+    const real = copyTiming.timeoutMs;
+    copyTiming.timeoutMs = 10;
+    try {
+      const key = await putSpill("2026-10-23T15:30:00.000Z", [row("a"), row("b")]);
+      const h = setup({ send: () => new Promise<void>(() => {}) });
+      const tick = await h.run();
+      expect(tick).toMatchObject({ replayed: 0, objects: 0, backlog: 1, error: "send timed out after 10 ms" });
+      expect(await keys()).toEqual([key]);
+      // The lease is released, so the next tick isn't locked out by the stall.
+      expect(await acquireLease(env.KEYS_DB, "basin-spill-replay", "next", NOW.getTime(), 1_000)).toBe(true);
+    } finally {
+      copyTiming.timeoutMs = real;
+    }
+  });
+
   it("sends an object's rows, then deletes it, and reports", async () => {
     await putSpill("2026-10-23T15:30:00.000Z", [row("a"), row("b")]);
     const { s, sent } = stream();

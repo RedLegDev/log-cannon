@@ -14,9 +14,11 @@ import {
   SPILL_PREFIX,
   basinWriteEnabled,
   batchRows,
+  copyTiming,
   gunzipRows,
   gzipRows,
   spillKeyTime,
+  within,
   type LogStream,
 } from "./basin";
 import type { LogRow } from "./parse/row";
@@ -154,7 +156,11 @@ async function replayObject(
     let error: string | undefined;
     if (i === 0 || !pastDeadline()) {
       try {
-        await stream.send(batches[i]);
+        // Bounded like a request copy's send: a send that stalls would hold
+        // the tick, and the lease with it, until the runtime ended the cron
+        // invocation. A send cut here may still land, and the next tick then
+        // sends its rows again (duplicate ids, never a loss).
+        await within(stream.send(batches[i]), copyTiming.timeoutMs, "send");
         sent += batches[i].length;
         continue;
       } catch (e) {

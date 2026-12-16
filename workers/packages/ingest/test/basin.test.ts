@@ -7,6 +7,9 @@ import {
   COPY_WATCHDOG_MS,
   SPILL_TIMEOUT_MS,
   SPILL_RESERVE_MS,
+  SPILL_ERROR_BACKOFF_MS,
+  SPILL_HEDGE_MS,
+  SPILL_MAX_ATTEMPTS,
   SPILL_RETRY_MIN_MS,
   TELEMETRY_SPILL_TIMEOUT_MS,
   isBasinLoss,
@@ -35,6 +38,8 @@ const realSleep = copyTiming.sleep;
 beforeEach(async () => {
   slept = [];
   copyTiming.sleep = async (ms) => void slept.push(ms);
+  // A refused spill put backs off for real; keep it to a millisecond.
+  copyTiming.spillErrorBackoffMs = 1;
   await clearSpill();
 });
 afterEach(() => {
@@ -44,6 +49,9 @@ afterEach(() => {
   copyTiming.watchdogMs = COPY_WATCHDOG_MS;
   copyTiming.spillReserveMs = SPILL_RESERVE_MS;
   copyTiming.spillRetryMinMs = SPILL_RETRY_MIN_MS;
+  copyTiming.spillHedgeMs = SPILL_HEDGE_MS;
+  copyTiming.spillErrorBackoffMs = SPILL_ERROR_BACKOFF_MS;
+  copyTiming.spillMaxAttempts = SPILL_MAX_ATTEMPTS;
   copyTiming.telemetrySpillTimeoutMs = TELEMETRY_SPILL_TIMEOUT_MS;
   vi.restoreAllMocks();
 });
@@ -393,7 +401,7 @@ describe("writeCopy retry and spill", () => {
     expect(err.spillError).toBe("r2 unavailable");
   });
 
-  it("tries a failed R2 put once more, and spills everything when that one lands", async () => {
+  it("tries a refused R2 put again, and spills everything when that one lands", async () => {
     const { stream } = flakyStream(() => true);
     let puts = 0;
     const flaky = {
@@ -481,9 +489,10 @@ describe("spill and copy time limits", () => {
     expect(err.spillError).toBe("spill timed out after 5 ms");
   });
 
-  // refs #190: a stalled first put gets a second one, under a new key, in the
-  // time left before the watchdog.
-  describe("second spill attempt", () => {
+  // A stalled R2 put rarely recovers and a fresh one usually lands (refs
+  // #190), so the spill hedges: another put, under a new key, whenever the
+  // ones in flight have gone spillHedgeMs without settling, inside one total.
+  describe("hedged spill puts", () => {
     /** A bucket whose put `n` (0-based) stalls forever when `stall(n)`, and
      * otherwise lands in the real spill bucket. */
     function stallingBucket(stall: (n: number) => boolean) {
@@ -500,6 +509,7 @@ describe("spill and copy time limits", () => {
       copyTiming.spillTimeoutMs = 5;
       copyTiming.spillReserveMs = 0;
       copyTiming.spillRetryMinMs = 1;
+      copyTiming.spillHedgeMs = 5;
     });
 
     it("spills the rows when the first put stalls and the second lands", async () => {
@@ -514,31 +524,91 @@ describe("spill and copy time limits", () => {
       expect(await spilledRows()).toHaveLength(2);
     });
 
-    it("reports the rows as lost when both puts stall", async () => {
+    it("keeps starting puts while they stall, and the first to land saves the rows", async () => {
       const { stream } = flakyStream(() => true);
-      const { bucket, keys } = stallingBucket(() => true);
-      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 40 }).catch((e) => e);
-      expect(err.spillError).toMatch(/^spill timed out after \d+ ms$/);
-      expect(err.outcome).toMatchObject({ spilled: 0, lost: 2, spillAttempts: 2 });
-      expect(keys).toHaveLength(2);
+      const { bucket, keys } = stallingBucket((n) => n < 3);
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
+      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0, spillAttempts: 4 });
+      expect(new Set(keys).size).toBe(4);
+      expect(await spilledRows()).toHaveLength(2);
     });
 
-    it("makes no second attempt when too little of the watchdog is left", async () => {
+    it("leaves a stalled put running, so one that lands late still saves the rows", async () => {
+      copyTiming.spillHedgeMs = 20;
+      const { stream } = flakyStream(() => true);
+      const keys: string[] = [];
+      // The first put takes 50 ms, past two hedges; the hedges stall forever.
+      const bucket = {
+        put: async (k: string, v: Blob, o?: R2PutOptions) => {
+          keys.push(k);
+          if (keys.length > 1) return never();
+          await new Promise((r) => setTimeout(r, 50));
+          return env.BASIN_SPILL.put(k, v, o);
+        },
+      };
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
+      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0 });
+      expect(err.outcome.spillAttempts).toBeGreaterThan(1);
+      expect(await spilledRows()).toHaveLength(2);
+    });
+
+    it("starts at most spillMaxAttempts puts, and reports the rows as lost when all stall", async () => {
+      copyTiming.spillHedgeMs = 2;
+      copyTiming.spillMaxAttempts = 3;
+      const { stream } = flakyStream(() => true);
+      const { bucket, keys } = stallingBucket(() => true);
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 60 }).catch((e) => e);
+      expect(err.spillError).toMatch(/^spill timed out after \d+ ms$/);
+      expect(err.outcome).toMatchObject({ spilled: 0, lost: 2, spillAttempts: 3 });
+      expect(keys).toHaveLength(3);
+    });
+
+    it("retries a refused put after a backoff, without waiting out the hedge", async () => {
+      copyTiming.spillHedgeMs = 60_000;
+      const { stream } = flakyStream(() => true);
+      let puts = 0;
+      const bucket = {
+        put: async (k: string, v: Blob, o?: R2PutOptions) => {
+          if (puts++ < 3) throw new Error("put: (10043)");
+          return env.BASIN_SPILL.put(k, v, o);
+        },
+      };
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
+      expect(err.spillError).toBeUndefined();
+      expect(err.outcome).toMatchObject({ spilled: 2, lost: 0, spillAttempts: 4 });
+      expect(await spilledRows()).toHaveLength(2);
+    });
+
+    it("gives up with the refusal once every allowed put was refused", async () => {
+      copyTiming.spillMaxAttempts = 4;
+      const { stream } = flakyStream(() => true);
+      let puts = 0;
+      const bucket = { put: async () => { puts++; throw new Error("put: (10043)"); } };
+      const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 5_000 }).catch((e) => e);
+      expect(err.spillError).toBe("put: (10043)");
+      expect(err.outcome).toMatchObject({ spilled: 0, lost: 2, spillAttempts: 4 });
+      expect(puts).toBe(4);
+    });
+
+    it("starts no put with less than spillRetryMinMs left", async () => {
       copyTiming.spillReserveMs = 2_000;
       copyTiming.spillRetryMinMs = 1_000;
       const { stream } = flakyStream(() => true);
       const { bucket, keys } = stallingBucket(() => true);
+      // 2,500 - 2,000 leaves 500 ms: under the minimum, so the first put is the only one.
       const err = await writeCopy(stream, copy(), { spill: bucket, watchdogMs: 2_500 }).catch((e) => e);
-      expect(err.spillError).toBe("spill timed out after 5 ms");
+      expect(err.spillError).toBe("spill timed out after 500 ms");
       expect(err.outcome).toMatchObject({ spilled: 0, lost: 2 });
       expect(err.outcome.spillAttempts).toBeUndefined();
       expect(keys).toHaveLength(1);
     });
 
-    it("makes no second attempt without a watchdog (the telemetry copy)", async () => {
+    it("without a watchdog (the telemetry copy) the spill gets spillTimeoutMs and no more", async () => {
+      copyTiming.spillHedgeMs = 60_000;
       const { stream } = flakyStream(() => true);
       const { bucket, keys } = stallingBucket(() => true);
       const err = await writeCopy(stream, copy(), { spill: bucket }).catch((e) => e);
+      expect(err.spillError).toBe("spill timed out after 5 ms");
       expect(err.outcome).toMatchObject({ spilled: 0, lost: 2 });
       expect(keys).toHaveLength(1);
     });
@@ -678,8 +748,8 @@ describe("copyToBasin spill reporting", () => {
 
   it("reports an R2 put failure as an Error with the lost row count", async () => {
     const { logged, event } = await run({ put: async () => { throw new Error("r2 unavailable"); } });
-    expect(logged).toMatchObject({ spilledRows: 0, lostRows: 2, spillError: "r2 unavailable", spillAttempts: 2 });
-    expect(event).toMatchObject({ "@l": "Error", LostRows: 2, SpillError: "r2 unavailable", SpillAttempts: 2 });
+    expect(logged).toMatchObject({ spilledRows: 0, lostRows: 2, spillError: "r2 unavailable", spillAttempts: SPILL_MAX_ATTEMPTS });
+    expect(event).toMatchObject({ "@l": "Error", LostRows: 2, SpillError: "r2 unavailable", SpillAttempts: SPILL_MAX_ATTEMPTS });
   });
 
   it("a loss still reports when a spill report just used the throttle", async () => {

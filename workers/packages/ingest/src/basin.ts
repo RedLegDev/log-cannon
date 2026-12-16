@@ -116,8 +116,7 @@ export interface BasinOutcome {
   spilled: number;
   /** Rows neither sent nor spilled: no bucket, or its put failed too. */
   lost: number;
-  /** 2 when the first spill attempt failed and a second put was started
-   * (`SPILL_RESERVE_MS`); absent otherwise. */
+  /** Spill puts started, when more than one was (`hedgedPut`); absent otherwise. */
   spillAttempts?: number;
 }
 
@@ -170,38 +169,65 @@ export const SEND_TIMEOUT_MS = 5_000;
 export const COPY_DEADLINE_MS = 20_000;
 
 /**
- * Longest a request copy's spill (gzip finish and R2 put) may take. Without
- * it, an R2 put that stalls holds the copy until the runtime cancels
+ * Shortest total a copy's spill (gzip finish and R2 puts) gets. Without a
+ * bound, an R2 put that stalls holds the copy until the runtime cancels
  * `waitUntil`, and its rows go with nothing reported (seen 2026-10-26 01:59,
  * refs #175). 20 s of sends + 7 s of spill fits `waitUntil`'s ~30 s; the
  * spill is the only step that saves the rows. On 2026-10-28 one row was lost
  * to the earlier 3 s limit during a Pipelines slowdown (refs #166, #169).
  *
- * This is the first attempt's limit. A request copy whose first attempt fails
- * or times out gets a second put, under a new key, with whatever is left
- * before `COPY_WATCHDOG_MS` minus `SPILL_RESERVE_MS`; only if that fails too
- * are its rows lost. R2 puts stalled for a few seconds during Pipelines stalls
- * on 2026-11-12, 11-16 and 11-18, and the first attempt alone lost 21 rows
- * (refs #190).
+ * A request copy gets more when its sends ended early: everything left before
+ * `COPY_WATCHDOG_MS` less `SPILL_RESERVE_MS`, which is about 15.5 s after the
+ * usual two timed-out sends. Inside that total the puts are hedged (see
+ * `SPILL_HEDGE_MS`).
  */
 export const SPILL_TIMEOUT_MS = 7_000;
 
 /**
- * Time a request copy's second spill attempt leaves before `COPY_WATCHDOG_MS`,
- * so the copy still ends, and its failure report still lands, inside
- * `waitUntil`. A second attempt that would get less than `SPILL_RETRY_MIN_MS`
- * isn't started.
+ * Time a request copy's spill leaves before `COPY_WATCHDOG_MS`, so the copy
+ * still ends, and its failure report still lands, inside `waitUntil`.
  */
 export const SPILL_RESERVE_MS = 2_000;
+
+/**
+ * A spill put that hasn't settled after this long gets company: another put
+ * of the same rows under a new key, with the earlier ones left running. The
+ * first to land saves the rows.
+ *
+ * R2 puts stall for seconds during Pipelines stalls, and a stalled put rarely
+ * recovers, while a fresh one usually works: from 2026-11-18 to 12-16 a second
+ * put (then started only after the first had used its whole 7 s) saved 139 of
+ * the 156 copies that needed one, and the other 17 lost 68 rows with most of
+ * their time spent waiting on two puts (refs #190). Hedging spends the same
+ * total on up to `SPILL_MAX_ATTEMPTS` puts instead of two.
+ *
+ * Every put has its own key, so a put that lands after another already won
+ * leaves a second object, and the replay sends its rows again: duplicate ids,
+ * the at-least-once caveat of a retried send, never a loss.
+ */
+export const SPILL_HEDGE_MS = 2_500;
+
+/** A put isn't started with less than this left: it couldn't finish. */
 export const SPILL_RETRY_MIN_MS = 1_000;
+
+/**
+ * Wait before the next put when every put so far was refused outright (R2
+ * answering with an error, not stalling), doubling each time. Without it
+ * the attempts would all be spent in the first few milliseconds of an R2
+ * error burst.
+ */
+export const SPILL_ERROR_BACKOFF_MS = 250;
+
+/** Most puts one spill starts. Bounds the R2 writes a stall can cost. */
+export const SPILL_MAX_ATTEMPTS = 6;
 
 /**
  * Longest a whole request copy may run before `copyToBasin` reports it lost:
  * the copy deadline and the first spill attempt (27 s) plus the parse. The
  * copy starts at once, so 28 s leaves ~2 s of `waitUntil`'s ~30 s for the
- * report. A second spill attempt is held to `SPILL_RESERVE_MS` short of this,
- * timed from when `writeCopy` began, which is no later than the watchdog's
- * start. Anything that still hangs is at least reported rather than cancelled
+ * report. The spill is held to `SPILL_RESERVE_MS` short of this, timed from
+ * when `writeCopy` began, which is no later than the watchdog's start.
+ * Anything that still hangs is at least reported rather than cancelled
  * silently.
  */
 export const COPY_WATCHDOG_MS = 28_000;
@@ -223,7 +249,10 @@ export const copyTiming = {
   spillTimeoutMs: SPILL_TIMEOUT_MS,
   watchdogMs: COPY_WATCHDOG_MS,
   spillReserveMs: SPILL_RESERVE_MS,
+  spillHedgeMs: SPILL_HEDGE_MS,
   spillRetryMinMs: SPILL_RETRY_MIN_MS,
+  spillErrorBackoffMs: SPILL_ERROR_BACKOFF_MS,
+  spillMaxAttempts: SPILL_MAX_ATTEMPTS,
   telemetrySpillTimeoutMs: TELEMETRY_SPILL_TIMEOUT_MS,
 };
 
@@ -240,6 +269,77 @@ export async function within<T>(work: Promise<T>, ms: number, what: string): Pro
   } finally {
     if (id !== undefined) clearTimeout(id);
   }
+}
+
+/**
+ * Run `put` until one call succeeds or `totalMs` is up, and resolve with how
+ * many were started. Another call starts whenever the ones in flight have
+ * gone `copyTiming.spillHedgeMs` without settling (they keep running), or,
+ * after a doubling backoff, when every call so far was refused. At most
+ * `copyTiming.spillMaxAttempts` calls, none with under
+ * `copyTiming.spillRetryMinMs` left.
+ *
+ * Rejects with the last refusal once nothing is in flight and no further call
+ * can start, or with "spill timed out after `totalMs` ms" while any is still
+ * stalled at the limit. `attempts` on the error says how many were started.
+ */
+export function hedgedPut(put: () => Promise<void>, totalMs: number): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const started = Date.now();
+    let attempts = 0;
+    let inFlight = 0;
+    let refusals = 0;
+    let lastError: unknown;
+    let settled = false;
+    let next: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (act: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (next !== undefined) clearTimeout(next);
+      clearTimeout(limit);
+      act();
+    };
+    const fail = (e: unknown) =>
+      finish(() => reject(Object.assign(e instanceof Error ? e : new Error(String(e)), { attempts })));
+    const limit = setTimeout(
+      () => fail(inFlight > 0 || lastError === undefined ? new Error(`spill timed out after ${totalMs} ms`) : lastError),
+      totalMs,
+    );
+    const canStart = () =>
+      attempts < copyTiming.spillMaxAttempts &&
+      (attempts === 0 || totalMs - (Date.now() - started) >= copyTiming.spillRetryMinMs);
+    const schedule = (ms: number) => {
+      if (next !== undefined) clearTimeout(next);
+      next = setTimeout(start, ms);
+    };
+    const start = () => {
+      next = undefined;
+      if (settled) return;
+      if (!canStart()) {
+        // Nothing more will start. With puts still out, the limit decides.
+        if (inFlight === 0) fail(lastError ?? new Error(`spill timed out after ${totalMs} ms`));
+        return;
+      }
+      attempts++;
+      inFlight++;
+      // Wrapped, so a `put` that throws before returning a promise is a
+      // refusal like any other.
+      (async () => put())().then(
+        () => finish(() => resolve(attempts)),
+        (e: unknown) => {
+          inFlight--;
+          lastError = e;
+          if (settled || inFlight > 0) return;
+          // Every put so far was refused: don't wait out the hedge timer.
+          if (!canStart()) fail(e);
+          else schedule(copyTiming.spillErrorBackoffMs * 2 ** refusals++);
+        },
+      );
+      schedule(copyTiming.spillHedgeMs);
+    };
+    start();
+  });
 }
 
 /** The part of the `BASIN_SPILL` R2 binding a copy writes with. */
@@ -309,14 +409,14 @@ export interface CopyOptions {
    * late.
    */
   spillOnly?: boolean;
-  /** The spill's time limit; `copyTiming.spillTimeoutMs` when absent. */
+  /** The least the spill gets; `copyTiming.spillTimeoutMs` when absent. */
   spillTimeoutMs?: number;
   /**
    * The caller's limit on the whole copy (`copyToBasin`'s watchdog), timed
-   * from when `writeCopy` began. Given, a failed first spill attempt gets a
-   * second put in the time left before it, less `copyTiming.spillReserveMs`.
-   * Absent (the telemetry copy, which runs in what is left of `waitUntil`),
-   * there is no second attempt.
+   * from when `writeCopy` began. Given, the spill gets all the time left
+   * before it, less `copyTiming.spillReserveMs`, when that is more than
+   * `spillTimeoutMs`. Absent (the telemetry copy, which runs in what is left
+   * of `waitUntil`), `spillTimeoutMs` is all it gets.
    */
   watchdogMs?: number;
 }
@@ -432,27 +532,16 @@ export async function writeCopy(
             customMetadata: { rows: String(writer.rows) },
           });
         };
+        const floor = opts.spillTimeoutMs ?? copyTiming.spillTimeoutMs;
+        const left =
+          opts.watchdogMs === undefined ? 0 : opts.watchdogMs - (Date.now() - started) - copyTiming.spillReserveMs;
         try {
-          // A put that fails outright gets one more try inside the limit; one
-          // that stalls runs into the limit.
-          await within(
-            put().catch(() => put()),
-            opts.spillTimeoutMs ?? copyTiming.spillTimeoutMs,
-            "spill",
-          );
+          const attempts = await hedgedPut(put, Math.max(floor, left));
+          if (attempts > 1) out.spillAttempts = attempts;
         } catch (e) {
-          // Then a request copy gets a second attempt in the time left before
-          // its watchdog, minus room for the failure report (refs #190). Every
-          // put has its own key, so an abandoned put that lands late shows up
-          // as duplicate ids under another key (the at-least-once caveat of
-          // a retried send), never as a loss.
-          const left =
-            opts.watchdogMs === undefined
-              ? 0
-              : opts.watchdogMs - (Date.now() - started) - copyTiming.spillReserveMs;
-          if (left < copyTiming.spillRetryMinMs) throw e;
-          out.spillAttempts = 2;
-          await within(put(), left, "spill");
+          const attempts = (e as { attempts?: number }).attempts ?? 1;
+          if (attempts > 1) out.spillAttempts = attempts;
+          throw e;
         }
         out.spilled = spill.rows;
       } catch (e) {
@@ -484,7 +573,7 @@ export interface BasinFailure {
   lostRows?: number;
   /** Why the spill didn't happen, when it didn't. */
   spillError?: string;
-  /** 2 when a second spill attempt was made (`BasinOutcome.spillAttempts`). */
+  /** Spill puts started, when more than one was (`BasinOutcome.spillAttempts`). */
   spillAttempts?: number;
 }
 
