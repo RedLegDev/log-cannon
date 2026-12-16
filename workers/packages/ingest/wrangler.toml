@@ -73,6 +73,13 @@ SLOW_REQUEST_SOURCE = "log-cannon-ingest"
 ALERTS_MODE = "off"
 ALERT_LAG_SECONDS = "180"
 ALERTS_SOURCE = "log-cannon-alerts"
+# Dead-man check (src/deadman.ts): GET /health/deadman answers 503 when no
+# alert has evaluated cleanly for DEADMAN_STALE_MINUTES (default 10; a stalled
+# Basin holds every tick) or when ingest has no store. Poll it from an outside
+# monitor, and/or set the DEADMAN_PING_URL secret for a per-minute heartbeat
+# from the cron (the URL while healthy, the URL with /fail on its path when
+# not). It sends no notice of its own: the outside monitor does that.
+# DEADMAN_STALE_MINUTES = "10"
 # Basin retention (refs #167), on the second cron: "off", "dry-run" (report
 # what it would drop, change nothing) or "delete" (also needs the
 # BASIN_CATALOG_TOKEN secret, R2 Data Catalog write, and a BASIN_EVENTS bucket

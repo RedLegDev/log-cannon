@@ -37,6 +37,7 @@ import { CLEF_FIELDS } from "./parse/clef";
 import { handleMcp, type CreateLogArgs } from "./mcp";
 import { handleAlerts, handleDestinations, handleFirings } from "./alerts/api";
 import { runAlerts } from "./alerts/evaluate";
+import { deadmanResponse, runDeadman } from "./deadman";
 import { runSupabasePull } from "./supabase/pull";
 import { runBasinSpillReplay } from "./basin-spill";
 import { RETENTION_CRON, runBasinRetention } from "./basin-retention";
@@ -126,6 +127,13 @@ interface Env {
   SUPABASE_PULL_PROJECTS?: string;
   SUPABASE_PULL_TABLES?: string;
   SUPABASE_ACCESS_TOKEN?: string;
+  /**
+   * The dead-man check (`src/deadman.ts`): is alerting itself alive, said
+   * without Basin. `/health/deadman` always answers. The cron's heartbeat is
+   * off until `DEADMAN_PING_URL` (a secret) is set.
+   */
+  DEADMAN_PING_URL?: string;
+  DEADMAN_STALE_MINUTES?: string | number;
 }
 
 /**
@@ -1097,7 +1105,32 @@ async function handleRead(
  * overrunning never stops the others.
  */
 export async function scheduled(env: Env): Promise<void> {
-  await Promise.all([alertsTick(env), supabasePullTick(env), basinSpillReplayTick(env)]);
+  const alerts = alertsTick(env);
+  await Promise.all([alerts, supabasePullTick(env), basinSpillReplayTick(env), deadmanTick(env, alerts)]);
+}
+
+/**
+ * How long the heartbeat waits for this tick's alert evaluation. It is sent
+ * after the evaluation so that the tick which ends an outage, or the first
+ * one after alerts are switched on, reports healthy; an evaluation that hangs
+ * can't hold it back longer than this.
+ */
+const DEADMAN_ALERTS_WAIT_MS = 20_000; // not exported: the runtime rejects a numeric export on the entry module
+
+async function deadmanTick(env: Env, alerts: Promise<void>): Promise<void> {
+  const url = env.DEADMAN_PING_URL?.trim();
+  if (!url) return;
+  try {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([alerts, new Promise<void>((resolve) => void (timer = setTimeout(resolve, DEADMAN_ALERTS_WAIT_MS)))]);
+    if (timer !== undefined) clearTimeout(timer);
+    const tick = await runDeadman(env, url, new Date());
+    if (!tick.status.ok) {
+      console.warn(JSON.stringify({ event: "deadman-failing", checks: tick.status.checks, ping: tick.ping }));
+    }
+  } catch (e) {
+    console.error(JSON.stringify({ event: "deadman-tick-failed", error: e instanceof Error ? e.message : String(e) }));
+  }
 }
 
 async function basinSpillReplayTick(env: Env): Promise<void> {
@@ -1181,6 +1214,17 @@ export default {
         return errorResponse(405, "Method not allowed");
       }
       return jsonResponse({ status: "ok" });
+    }
+
+    // The dead-man check (src/deadman.ts): 503 when alerting has gone dark.
+    // Unauthenticated like /health, and under its `/health*` route. HEAD too:
+    // it is the default probe of several uptime monitors.
+    if (path === "/health/deadman") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "Method not allowed");
+      }
+      const res = await deadmanResponse(env, new Date());
+      return request.method === "HEAD" ? new Response(null, { status: res.status, headers: res.headers }) : res;
     }
 
     // Admin API. Must be dispatched before the POST-only gate below, which

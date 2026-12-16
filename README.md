@@ -148,6 +148,7 @@ curl "https://logs.yourdomain.com/api/v1/logs?source=your-key-name&hours=1" -H "
 | `/api/v1/alerts`, `/api/v1/alert-destinations` | various | Alert and destination management |
 | `/v1/keys` | various | Key registry admin API (admin scope) |
 | `/health` | GET | `{"status":"ok"}` |
+| `/health/deadman` | GET, HEAD | 200 while alerting is alive, 503 when it has gone dark (see [Dead-man check](#dead-man-check)) |
 
 Every read path also answers under `/v2` (`/v2/api/v1/query`), an alias for callers that moved before cutover. Unprefixed `/api/v1/logs` rows carry `timestamp` beside `ts` for v1 callers.
 
@@ -238,6 +239,27 @@ WHERE source = 'log-cannon-ingest' AND level = 'Error' AND message LIKE '%Basin 
 ```
 
 The failure report's own copy goes straight to the spill when the stream is the problem, so a stream outage is paged when the replay delivers it, not during the outage.
+
+## Dead-man check
+
+Every alert reads Basin, and the evaluator holds a whole tick while Basin trails the evaluation window, so a Basin or Pipelines stall stops every alert at once. The evaluator's own "Alerts held" Warning is written to Basin, the store that is behind. The dead-man check says so somewhere else. It reads only D1 and the Worker's config.
+
+| Check | Fails when |
+|-------|-----------|
+| `alert-evaluation` | No alert evaluation has ended without an error for `DEADMAN_STALE_MINUTES` (or twice the shortest alert interval, if that is longer). Covers a stalled Basin, failing Basin queries, a stuck lease and a dead cron alike. Passes with `ALERTS_MODE = "off"` or no enabled alert. |
+| `ingest-write` | `BASIN_WRITE` isn't `"true"` or the `LOGS` binding is missing, so ingest is answering 2xx and storing nothing. |
+
+It sends no notice itself. Point a monitor that runs outside the Worker at it, one or both ways:
+
+- **Poll** `GET /health/deadman`: 200 while every check passes, 503 otherwise, with each check's `ok` and age in the body. `HEAD` gets the same status with no body. Unauthenticated, like `/health`, and cached for 30 s per isolate. Have the monitor alarm on two failures in a row: for up to a minute after alerts are first switched on, or a first alert is created, nothing has evaluated yet.
+- **Heartbeat**: set the `DEADMAN_PING_URL` secret and the cron POSTs to it every minute while healthy, and to the same URL with `/fail` added to its path otherwise (a D1 outage included). Point it at a heartbeat monitor that alarms when pings stop (the `/fail` suffix is the common convention). This is the one that also catches a cron or a Worker that has stopped.
+
+| Var | Default | Description |
+|-----|---------|-------------|
+| `DEADMAN_STALE_MINUTES` | `10` | Minutes without a clean alert evaluation before `alert-evaluation` fails |
+| `DEADMAN_PING_URL` | — | Heartbeat URL. A secret: whoever holds it can keep the monitor quiet |
+
+Alerts don't catch up after a stall: each evaluates its own window ending at the (lagged) present, so an alert whose window is shorter than the gap never looks at part of it. After an outage, check those sources by hand.
 
 ## Ingest latency
 
