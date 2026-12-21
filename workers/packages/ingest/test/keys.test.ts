@@ -252,7 +252,11 @@ describe("two-tier key cache and bounded lookup (refs #151)", () => {
     for (const entry of forged) {
       bodies.set(url, JSON.stringify(entry));
       __resetKeyCache({ keepL2: true });
-      const { record, source } = await resolveKey("k-forged", env.KEYS_DB, now);
+      // Await the D1 fill's L2 write, or it can land after the next
+      // iteration's overwrite and restore the genuine entry.
+      const fill = background();
+      const { record, source } = await resolveKey("k-forged", env.KEYS_DB, now, fill);
+      await fill.settled();
       expect(source).toBe("d1");
       expect(record.name).toBe("Real");
     }

@@ -6,6 +6,9 @@ packages:
 # plugin's own pin is >= 4.6.6.
 overrides:
   zod: ^4.6.6
+  # GHSA-37g9-w4hg-h9qr (ws pong-flood DoS, fixed in 8.23.0). miniflare pins
+  # ws exactly; drop this once the wrangler/vitest-plugin pin is >= 8.23.0.
+  ws: ^8.23.1
 
 # pnpm 11 requires an explicit decision per dependency that ships a build
 # script, and exits 1 until every one is resolved. Without this stanza
