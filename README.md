@@ -180,7 +180,7 @@ Basin SQL is Apache DataFusion, not ClickHouse. The full reference (table schema
 
 - `ts` is the event time and `received_at` when the Worker accepted it; Basin adds `__ingest_ts`, which is the day partition. Filter on `ts` to bound a scan.
 - A query with no `LIMIT` gets `LIMIT 10000`. SELECT and WITH only: Basin SQL is read-only.
-- **Filters on `message`, `message_template`, `properties` and `exception` must be `LIKE '%…%'`.** Basin's writers record a string column's manifest upper bound from one row group instead of the whole file, and the reader prunes on it, so `=`, `IN`, prefix `LIKE` and range filters on those columns miss rows (#187). `basin/check-manifest-bounds.py` finds bad files and `basin/repair-manifest-bounds.py` rebuilds their manifest entries.
+- **Prefer `LIKE '%…%'` for filters on `message`, `message_template`, `properties` and `exception`.** Until December 2026 Basin's writers recorded a string column's manifest upper bound from one row group instead of the whole file, and the reader prunes on it, so `=`, `IN`, prefix `LIKE` and range filters on those columns missed rows (#187). Cloudflare has fixed the writers; `LIKE '%…%'` can't prune, so it stays correct either way. If a filter misses rows, `basin/check-manifest-bounds.py` finds files with bad bounds and `basin/repair-manifest-bounds.py` rebuilds their manifest entries.
 - Delivery is at-least-once. A retried send or a spill replay can store a row twice with the same `id`, visible as `count(*) > count(DISTINCT id)`. Alert thresholds should have margin.
 
 ### MCP server
