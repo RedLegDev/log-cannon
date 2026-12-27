@@ -265,8 +265,8 @@ export function decodeCursor(s: string): Cursor {
  * the cursor instant matches the ts arm and can't be pruned on id at all; the
  * only file a bad id bound could drop is one whose rows all sit at or beyond
  * the cursor instant with its first row exactly at it, and only rows at that
- * one instant. That is the narrowest exposure an (ts, id) key can have, and
- * the hourly bound repair (#187) closes it for data over an hour old.
+ * one instant. That is the narrowest exposure an (ts, id) key can have. Basin's
+ * writers were fixed in December 2026, so it only matters if the bug returns.
  */
 function cursorCondition(c: Cursor): string {
   const ts = `TIMESTAMP ${sqlString(c.ts)}`;
