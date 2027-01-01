@@ -137,10 +137,11 @@ export class BasinCopyError extends Error {
 }
 
 /**
- * Backoff before each retry of a failed send. The retries are a budget for the
- * whole copy, not per batch: a stream that is down fails every batch, and the
- * copy has to finish (spill included) inside `waitUntil`'s ~30 s after the
- * response. Worst case is four attempts and 7.5 s of waiting.
+ * Backoff before each retry of a send the stream refused. The retries are a
+ * budget for the whole copy, not per batch: a stream that is down fails every
+ * batch, and the copy has to finish (spill included) inside `waitUntil`'s
+ * ~30 s after the response. Worst case is four attempts and 7.5 s of waiting.
+ * A send that timed out is not retried (see `SEND_TIMEOUT_MS`).
  */
 export const SEND_RETRY_DELAYS_MS: readonly number[] = [500, 2_000, 5_000];
 
@@ -152,14 +153,24 @@ export const SEND_RETRY_DELAYS_MS: readonly number[] = [500, 2_000, 5_000];
 export const SEND_RETRY_BUDGET_MS = 12_000;
 
 /**
- * Longest one send attempt may take before it counts as failed. A Pipelines
- * send can stall rather than fail, and without a bound the copy waits until
- * the runtime cancels `waitUntil`, with nothing spilled or reported (refs
- * #175). A timed-out attempt goes through the same retry and spill as a
- * rejected one. The abandoned send may still land, so a row can reach Basin
- * twice: the same at-least-once caveat as a retry.
+ * Longest one send attempt may take before the copy gives up on the stream
+ * and spills. A Pipelines send can stall rather than fail, and without a
+ * bound the copy waits until the runtime cancels `waitUntil`, with nothing
+ * spilled or reported (refs #175).
+ *
+ * A send that times out is slow, not failed: it can't be cancelled, and it
+ * almost always lands. On 2026-12-31 06:00 and 2027-01-01 15:30 UTC every
+ * spilled row was also in Basin from the abandoned sends, first landing 5 to
+ * 35 s after the request (refs #166). So a timeout isn't retried: a second
+ * send of the same batch beside the first only lands a second copy of every
+ * row. The copy spills at once, the replay delivers, and the abandoned send
+ * landing too is the at-least-once caveat.
+ *
+ * 10 s is the time the old 5 s limit spent on an attempt and its retry
+ * (5 + 0.5 + 5), so the spill still gets the ~15.5 s the hedged puts were
+ * sized for, and a send that takes 5 to 10 s now counts as sent.
  */
-export const SEND_TIMEOUT_MS = 5_000;
+export const SEND_TIMEOUT_MS = 10_000;
 
 /**
  * Latest a send attempt may start, in milliseconds after the copy began, and
@@ -177,8 +188,8 @@ export const COPY_DEADLINE_MS = 20_000;
  * to the earlier 3 s limit during a Pipelines slowdown (refs #166, #169).
  *
  * A request copy gets more when its sends ended early: everything left before
- * `COPY_WATCHDOG_MS` less `SPILL_RESERVE_MS`, which is about 15.5 s after the
- * usual two timed-out sends. Inside that total the puts are hedged (see
+ * `COPY_WATCHDOG_MS` less `SPILL_RESERVE_MS`, about 16 s after a send that hit
+ * `SEND_TIMEOUT_MS`. Inside that total the puts are hedged (see
  * `SPILL_HEDGE_MS`).
  */
 export const SPILL_TIMEOUT_MS = 7_000;
@@ -257,7 +268,7 @@ export const COPY_WATCHDOG_MS = 28_000;
 export const TELEMETRY_SPILL_TIMEOUT_MS = 3_000;
 
 /**
- * Longest the spill replay waits on one send. Four times a request copy's
+ * Longest the spill replay waits on one send. Twice a request copy's
  * limit, because the replay has the time and cutting a send that would have
  * landed costs more here: the object stays, the tick ends, and the next tick
  * sends the same rows again. With sends taking 6 to 8 s, a 5 s limit would
@@ -286,11 +297,17 @@ export const copyTiming = {
   telemetrySpillTimeoutMs: TELEMETRY_SPILL_TIMEOUT_MS,
 };
 
-/** `work`, rejected with "`what` timed out after `ms` ms" if it hasn't settled by then. */
+/** `within` gave up waiting. The work it raced may still be running, and may
+ * still succeed. */
+export class TimedOutError extends Error {
+  override name = "TimedOutError";
+}
+
+/** `work`, rejected with a TimedOutError, "`what` timed out after `ms` ms", if it hasn't settled by then. */
 export async function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
   let id: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    id = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms);
+    id = setTimeout(() => reject(new TimedOutError(`${what} timed out after ${ms} ms`)), ms);
   });
   try {
     // The race keeps a handler on the abandoned work, so its late rejection
@@ -473,9 +490,10 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * parse is skipped and the rest still go out, so one bad chunk never costs its
  * siblings.
  *
- * A failed or timed-out send (`SEND_TIMEOUT_MS`) is retried from the copy's
- * budget (`SEND_RETRY_DELAYS_MS`). Once that is spent, or the copy reaches
- * `COPY_DEADLINE_MS`, the stream is taken to be down: nothing more is sent, and
+ * A send the stream refused is retried from the copy's budget
+ * (`SEND_RETRY_DELAYS_MS`). Once that is spent, a send times out
+ * (`SEND_TIMEOUT_MS`, never retried), or the copy reaches `COPY_DEADLINE_MS`,
+ * the stream is taken to be down: nothing more is sent, and
  * every row not yet sent (the failing batch, the batches behind it and the
  * bodies not yet parsed) goes to one spill object for the cron to replay. A
  * row is sent or spilled, never both. Whatever happened is reported through a
@@ -510,7 +528,9 @@ export async function writeCopy(
         await within(stream.send(batch), Math.min(copyTiming.timeoutMs, COPY_DEADLINE_MS - elapsed), "send");
         return true;
       } catch (e) {
-        const delay = copyTiming.delaysMs[out.retries];
+        // A timed-out send is still running and will most likely land; a
+        // retry beside it would only send the rows twice (refs #166).
+        const delay = e instanceof TimedOutError ? undefined : copyTiming.delaysMs[out.retries];
         if (delay === undefined || Date.now() - started + delay > SEND_RETRY_BUDGET_MS) {
           sendError = message(e);
           return false;

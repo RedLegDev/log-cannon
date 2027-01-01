@@ -437,25 +437,60 @@ describe("writeCopy retry and spill", () => {
 describe("writeCopy time limits", () => {
   const never = () => new Promise<void>(() => {});
 
-  it("a send that never settles times out, is retried, then spilled", async () => {
+  it("a send that never settles times out and is spilled at once, with no retry beside it", async () => {
     copyTiming.timeoutMs = 5;
-    const stream: LogStream = { send: never };
+    let attempts = 0;
+    const stream: LogStream = { send: () => (attempts++, never()) };
     const err = await writeCopy(stream, copy(), { spill: env.BASIN_SPILL }).catch((e) => e);
     expect(err).toBeInstanceOf(BasinCopyError);
     expect(err.message).toBe("send timed out after 5 ms");
-    expect(err.outcome).toMatchObject({ sends: 0, retries: SEND_RETRY_DELAYS_MS.length, spilled: 2, lost: 0 });
+    expect(err.outcome).toMatchObject({ sends: 0, retries: 0, spilled: 2, lost: 0 });
+    // The timed-out send is still running and usually lands: a second send of
+    // the same batch would only store every row twice more (refs #166).
+    expect(attempts).toBe(1);
+    expect(slept).toEqual([]);
     expect(await spilledRows()).toHaveLength(2);
   });
 
-  it("a hung attempt followed by a good one spills nothing", async () => {
+  it("sends nothing after a timeout: the batches behind it are spilled, not sent", async () => {
     copyTiming.timeoutMs = 5;
     const { stream: ok, sent } = flakyStream(() => false);
     let n = 0;
     const stream: LogStream = { send: (r) => (n++ === 0 ? never() : ok.send(r)) };
+    const bodies = [utf8(`${big("A")}\n${big("B")}\n`), utf8(`${small("C")}\n`)];
+    const err = await writeCopy(stream, copy({ bodies }), { spill: env.BASIN_SPILL }).catch((e) => e);
+    expect(err.outcome).toMatchObject({ rows: 0, sends: 0, retries: 0, spilled: 3, lost: 0 });
+    expect(n).toBe(1);
+    expect(sent).toEqual([]);
+    expect((await spilledRows()).map((r) => r.message)).toEqual(["A", "B", "C"]);
+  });
+
+  it("a slow send that settles inside the limit counts as sent", async () => {
+    copyTiming.timeoutMs = 50;
+    const { stream: ok, sent } = flakyStream(() => false);
+    const stream: LogStream = { send: async (r) => { await new Promise((res) => setTimeout(res, 10)); await ok.send(r); } };
     const out = await writeCopy(stream, copy(), { spill: env.BASIN_SPILL });
-    expect(out).toMatchObject({ rows: 2, sends: 1, retries: 1 });
+    expect(out).toMatchObject({ rows: 2, sends: 1, retries: 0 });
     expect(sent.flat()).toHaveLength(2);
     expect(await spilledRows()).toEqual([]);
+  });
+
+  it("a refusal is still retried, and a retry that then times out is not", async () => {
+    copyTiming.timeoutMs = 5;
+    let attempts = 0;
+    const stream: LogStream = {
+      send: () => (attempts++ === 0 ? Promise.reject(new Error("CF_SB_EDGE_FORWARDING_RECOVERY_EXHAUSTED")) : never()),
+    };
+    const err = await writeCopy(stream, copy(), { spill: env.BASIN_SPILL }).catch((e) => e);
+    expect(err.message).toBe("send timed out after 5 ms");
+    expect(err.outcome).toMatchObject({ sends: 0, retries: 1, spilled: 2, lost: 0 });
+    expect(attempts).toBe(2);
+    expect(slept).toEqual([SEND_RETRY_DELAYS_MS[0]]);
+  });
+
+  it("keeps the old total: one timed-out attempt costs what an attempt and its retry did", () => {
+    expect(SEND_TIMEOUT_MS).toBe(10_000);
+    expect(SEND_TIMEOUT_MS).toBeLessThanOrEqual(5_000 + SEND_RETRY_DELAYS_MS[0] + 5_000);
   });
 
   it("sends nothing more once the copy deadline passes, and spills the rest", async () => {
